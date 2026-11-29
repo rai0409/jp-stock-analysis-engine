@@ -168,10 +168,6 @@ from jp_stock_analysis.validation.forward_returns import (
     load_forward_return_report,
     write_forward_return_outputs,
 )
-from jp_stock_analysis.validation.jquants_financial_summary import (
-    acquire_incremental as acquire_financial_summary,
-    verify_financial_summary,
-)
 from jp_stock_analysis.validation.jquants_daily_bars import (
     DEFAULT_ADJUSTED_CLOSE_FILE,
     DEFAULT_FEATURE_FILE,
@@ -180,6 +176,12 @@ from jp_stock_analysis.validation.jquants_daily_bars import (
     build_daily_bars_analysis_features,
     fetch_jquants_daily_bars_incremental,
     write_daily_bars_quality_reports,
+)
+from jp_stock_analysis.validation.jquants_financial_summary import (
+    acquire_incremental as acquire_financial_summary,
+)
+from jp_stock_analysis.validation.jquants_financial_summary import (
+    verify_financial_summary,
 )
 from jp_stock_analysis.validation.jquants_listed_master import (
     export_jquants_listed_master_csv,
@@ -1371,18 +1373,36 @@ def _run_fetch_jquants_listed_master(args: argparse.Namespace) -> int:
 
 def _run_fetch_jquants_financial_summary(args: argparse.Namespace) -> int:
     if not args.allow_network:
-        print("error: fetch-jquants-financial-summary-incremental requires --allow-network", file=sys.stderr); return 1
+        print(
+            "error: fetch-jquants-financial-summary-incremental requires --allow-network",
+            file=sys.stderr,
+        )
+        return 1
     try:
-        state = acquire_financial_summary(JQuantsProvider(cache_dir=args.cache_dir, live=True), universe_file=args.universe_file, store_dir=args.store_dir, allow_network=True, sleep_seconds=args.sleep_seconds, rate_limit_cooldown_seconds=args.rate_limit_cooldown_seconds, max_rate_limit_retries=args.max_rate_limit_retries)
+        state = acquire_financial_summary(
+            JQuantsProvider(cache_dir=args.cache_dir, live=True),
+            universe_file=args.universe_file,
+            store_dir=args.store_dir,
+            allow_network=True,
+            sleep_seconds=args.sleep_seconds,
+            rate_limit_cooldown_seconds=args.rate_limit_cooldown_seconds,
+            max_rate_limit_retries=args.max_rate_limit_retries,
+        )
     except (ValueError, JPStockAnalysisError, OSError) as exc:
-        print(f"error: {exc}", file=sys.stderr); return 1
-    print(f"Financial Summary store updated: rows={state['rows']} -> {state['output_file']}"); return 0 if not state['failed_tickers'] else 2
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    print(f"Financial Summary store updated: rows={state['rows']} -> {state['output_file']}")
+    return 0 if not state["failed_tickers"] else 2
 
 
 def _run_verify_jquants_financial_summary(args: argparse.Namespace) -> int:
-    try: verify_financial_summary(store_dir=args.store_dir, universe_file=args.universe_file)
-    except (ValueError, JPStockAnalysisError, OSError) as exc: print(f"error: {exc}", file=sys.stderr); return 1
-    print("Financial Summary store verified"); return 0
+    try:
+        verify_financial_summary(store_dir=args.store_dir, universe_file=args.universe_file)
+    except (ValueError, JPStockAnalysisError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    print("Financial Summary store verified")
+    return 0
 
 
 def _run_filter_topix_universe_by_coverage(args: argparse.Namespace) -> int:

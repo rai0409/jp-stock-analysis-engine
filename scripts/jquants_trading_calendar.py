@@ -1,4 +1,5 @@
 """Select cash-equity trading days from the J-Quants V2 calendar."""
+
 from __future__ import annotations
 
 import json
@@ -6,7 +7,7 @@ import os
 import time
 import urllib.parse
 import urllib.request
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 URL = "https://api.jquants.com/v2/markets/calendar"
@@ -64,7 +65,7 @@ def next_trading_day(after, today, cache_dir):
     rows = None
     try:
         cached = json.loads(path.read_text(encoding="utf-8"))
-        age = datetime.now(timezone.utc) - datetime.fromisoformat(cached["generated_at"])
+        age = datetime.now(UTC) - datetime.fromisoformat(cached["generated_at"])
         if timedelta(0) <= age < timedelta(hours=20):
             validate(cached["data"])
             rows = cached["data"]
@@ -75,7 +76,10 @@ def next_trading_day(after, today, cache_dir):
         path.parent.mkdir(parents=True, exist_ok=True)
         temp = path.with_suffix(f".{os.getpid()}.tmp")
         try:
-            temp.write_text(json.dumps({"generated_at": datetime.now(timezone.utc).isoformat(), "data": rows}), encoding="utf-8")
+            temp.write_text(
+                json.dumps({"generated_at": datetime.now(UTC).isoformat(), "data": rows}),
+                encoding="utf-8",
+            )
             os.replace(temp, path)
         finally:
             temp.unlink(missing_ok=True)
