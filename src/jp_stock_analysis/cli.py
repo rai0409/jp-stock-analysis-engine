@@ -34,6 +34,7 @@ export (file-based, offline; see docs/topix1000_export_provider.md):
 from __future__ import annotations
 
 import argparse
+import subprocess
 import sys
 from datetime import date
 from pathlib import Path
@@ -187,6 +188,7 @@ from jp_stock_analysis.validation.jquants_listed_master import (
     export_jquants_listed_master_csv,
 )
 from jp_stock_analysis.validation.jquants_prices import export_jquants_prices_csv
+from jp_stock_analysis.validation.jpx_historical_prices import normalize_months
 from jp_stock_analysis.validation.no_lookahead import (
     load_bundle_disclosure_date,
     load_readiness_report,
@@ -382,6 +384,15 @@ def build_parser() -> argparse.ArgumentParser:
         description="Japanese stock analysis engine (self-directed research tool)",
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
+
+    jpx_historical = subparsers.add_parser(
+        "normalize-jpx-historical-prices",
+        help="normalize immutable official JPX historical PDFs into raw daily-price CSVs",
+    )
+    jpx_historical.add_argument("--source-root", required=True)
+    jpx_historical.add_argument("--output-dir", required=True)
+    jpx_historical.add_argument("--from-month", required=True, help="YYYYMM")
+    jpx_historical.add_argument("--to-month", required=True, help="YYYYMM")
 
     analyze = subparsers.add_parser("analyze", help="run the analysis pipeline")
     analyze.add_argument(
@@ -2473,6 +2484,19 @@ def _build_exposure_observations(dataset, scored, horizon, factor_columns):
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.command == "normalize-jpx-historical-prices":
+        try:
+            report = normalize_months(
+                args.source_root, args.output_dir, args.from_month, args.to_month
+            )
+        except (ValueError, OSError, subprocess.SubprocessError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+        print(
+            f"JPX historical raw normalization: rows={report['rows_written']}, "
+            f"tickers={report['unique_tickers']}, status={report['status']} -> {args.output_dir}"
+        )
+        return 0 if report["status"] == "success" else 2
     if args.command == "validate-forward-returns":
         return _run_validate_forward_returns(args)
     if args.command == "prepare-price-csv":
