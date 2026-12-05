@@ -1,16 +1,19 @@
+import argparse
+import http.client
+import json
 import os
 import re
-import json
-import time
 import shutil
-import urllib.request
+import tempfile
+import time
 import urllib.error
-from urllib.parse import urlencode
+import urllib.request
+from contextlib import contextmanager
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from datetime import datetime, timedelta, timezone
+from urllib.parse import urlencode
 
 import pandas as pd
-
 
 PROJECT_DIR = Path(
     os.getenv(
@@ -28,10 +31,12 @@ UNIVERSE_FILE = Path(
 
 JST = timezone(timedelta(hours=9))
 
+MAX_PAGES = 100
 RAW_NAME = "financial_summary_raw.csv"
 COVERAGE_NAME = "financial_summary_coverage.csv"
 STATE_NAME = "financial_summary_auto_state.json"
 RUN_LOG_NAME = "financial_summary_auto_runs.jsonl"
+
 
 def get_external_candidates() -> list[str]:
     raw = os.getenv("JQUANTS_EXTERNAL_STORE_DIRS") or os.getenv("JQUANTS_EXTERNAL_STORE_DIR", "")
@@ -92,23 +97,33 @@ def ensure_external_has_existing_data(store: Path, store_type: str) -> None:
 
 
 def normalize_code_to_ticker(code):
-    s = str(code).strip()
-    if s.endswith("0") and len(s) == 5 and s[:4].isdigit():
-        return s[:4]
-    if s.endswith("0") and len(s) == 5 and s[:3].isdigit() and s[3].isalpha():
-        return s[:4]
-    return s
+    # Match validation.jquants_financial_summary.normalize_ticker while retaining
+    # the standalone script entry point and rejecting non-string wire values.
+    if not isinstance(code, str):
+        raise ValueError("invalid financial summary code")
+    ticker = code.strip().upper()
+    if len(ticker) == 5 and ticker.endswith("0"):
+        ticker = ticker[:-1]
+    if not re.fullmatch(r"[0-9][0-9A-Z]{3}", ticker):
+        raise ValueError("invalid financial summary code")
+    return ticker
 
 
 def extract_records(data):
-    if not isinstance(data, dict):
-        return []
-    if isinstance(data.get("data"), list):
-        return data["data"]
-    for value in data.values():
-        if isinstance(value, list):
-            return value
-    return []
+    rows = data.get("data") if isinstance(data, dict) else None
+    if not isinstance(rows, list):
+        raise ValueError("invalid financial summary records")
+    for row in rows:
+        if not isinstance(row, dict):
+            raise ValueError("invalid financial summary record")
+        normalize_code_to_ticker(row.get("Code"))
+        disclosed = row.get("DiscDate")
+        if not isinstance(disclosed, str) or not re.fullmatch(
+            r"[0-9]{4}-[0-9]{2}-[0-9]{2}", disclosed
+        ):
+            raise ValueError("invalid disclosure date")
+        date.fromisoformat(disclosed)
+    return rows
 
 
 def parse_subscription_window(message: str):
@@ -123,82 +138,77 @@ def fetch_one_date(target_date: str, api_key: str, max_attempts: int = 3):
         "x-api-key": api_key,
         "User-Agent": "jp-stock-analysis-engine-fin-summary-auto-backfill",
     }
-    url = "https://api.jquants.com/v2/fins/summary?" + urlencode({"date": target_date})
-    req = urllib.request.Request(url, headers=headers)
-
-    last_error = None
-
+    continuation_seen = False
     for attempt in range(1, max_attempts + 1):
+        records = []
+        seen = set()
+        query = {"date": target_date}
         try:
-            with urllib.request.urlopen(req, timeout=90) as res:
-                data = json.loads(res.read().decode("utf-8"))
-            return {
-                "ok": True,
-                "records": extract_records(data),
-                "attempt": attempt,
-                "reason": "OK",
-                "error": None,
-            }
-
-        except urllib.error.HTTPError as e:
-            body = e.read().decode("utf-8", errors="replace")
-            cov_start, cov_end = parse_subscription_window(body)
-
-            if e.code == 400 and cov_start and cov_end:
-                return {
-                    "ok": False,
-                    "records": [],
-                    "attempt": attempt,
-                    "reason": "OUT_OF_SUBSCRIPTION_DATE_RANGE",
-                    "error": {
-                        "type": "HTTPError",
-                        "code": e.code,
-                        "body": body[:1000],
-                        "subscription_start": cov_start,
-                        "subscription_end": cov_end,
-                    },
-                }
-
-            if e.code == 403:
-                return {
-                    "ok": False,
-                    "records": [],
-                    "attempt": attempt,
-                    "reason": "PLAN_NOT_AVAILABLE",
-                    "error": {
-                        "type": "HTTPError",
-                        "code": e.code,
-                        "body": body[:1000],
-                    },
-                }
-
-            return {
-                "ok": False,
-                "records": [],
-                "attempt": attempt,
-                "reason": "HTTP_ERROR",
-                "error": {
-                    "type": "HTTPError",
-                    "code": e.code,
-                    "body": body[:1000],
-                },
-            }
-
-        except Exception as e:
-            last_error = {
-                "type": type(e).__name__,
-                "error": repr(e),
-            }
+            for _ in range(MAX_PAGES):
+                url = "https://api.jquants.com/v2/fins/summary?" + urlencode(query)
+                request = urllib.request.Request(url, headers=headers)
+                with urllib.request.urlopen(request, timeout=90) as response:
+                    payload = json.load(response)
+                records.extend(extract_records(payload))
+                if "pagination_key" not in payload:
+                    return {
+                        "ok": True,
+                        "records": records,
+                        "attempt": attempt,
+                        "reason": "OK",
+                        "error": None,
+                    }
+                key = payload["pagination_key"]
+                if not isinstance(key, str) or not key.strip() or key in seen:
+                    raise ValueError("invalid continuation")
+                continuation_seen = True
+                seen.add(key)
+                query["pagination_key"] = key
+            raise ValueError("page limit exceeded")
+        except urllib.error.HTTPError as exc:
+            reason = "HTTP_ERROR"
+            error = {"type": "HTTPError", "code": exc.code}
+            if continuation_seen:
+                reason = "INCOMPLETE_PAGE_FETCH"
+            elif exc.code == 400:
+                try:
+                    body = exc.read(65536).decode(errors="replace")
+                except (OSError, http.client.HTTPException):
+                    body = ""
+                start, end = parse_subscription_window(body)
+                if start and end:
+                    reason = "OUT_OF_SUBSCRIPTION_DATE_RANGE"
+                    error.update(subscription_start=start, subscription_end=end)
+            elif exc.code == 403:
+                reason = "PLAN_NOT_AVAILABLE"
+        except ValueError:
+            reason = "INVALID_RESPONSE"
+            error = {"type": "InvalidResponse"}
+        except (OSError, http.client.HTTPException) as exc:
             if attempt < max_attempts:
                 time.sleep(30 * attempt)
+                continue
+            reason = "NETWORK_OR_DNS_RETRY_EXHAUSTED"
+            error = {"type": type(exc).__name__}
+        return {
+            "ok": False,
+            "records": [],
+            "attempt": attempt,
+            "reason": reason,
+            "error": error,
+        }
+    raise ValueError("max_attempts must be positive")
 
-    return {
-        "ok": False,
-        "records": [],
-        "attempt": max_attempts,
-        "reason": "NETWORK_OR_DNS_RETRY_EXHAUSTED",
-        "error": last_error,
-    }
+
+@contextmanager
+def atomic_output(path):
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as temp:
+        staging = Path(temp.name)
+    try:
+        yield staging
+        staging.replace(path)
+    finally:
+        staging.unlink(missing_ok=True)
 
 
 def get_latest_disc_date(raw_path: Path):
@@ -218,46 +228,45 @@ def get_latest_disc_date(raw_path: Path):
     return s.max()
 
 
-def build_target_dates(raw_path: Path, state_path: Path):
+RESTRICTION_REASONS = {"OUT_OF_SUBSCRIPTION_DATE_RANGE", "PLAN_NOT_AVAILABLE"}
+
+
+def recovery_queue(state):
+    # Never copy legacy HTTP bodies or request details into a new state or log.
+    queue = {}
+    for day, info in state.get("failed_dates_carryover", {}).items():
+        reason = info.get("reason") or info.get("type")
+        queue[day] = {"reason": reason if reason in RESTRICTION_REASONS else "RETRY_PENDING"}
+    return queue
+
+
+def build_target_dates(raw_path: Path, state_path: Path, *, resume_restricted_date=None):
     today = datetime.now(JST).date()
+    state = json.loads(state_path.read_text()) if state_path.exists() else {}
+    queue = recovery_queue(state)
+    restricted = {day for day, info in queue.items() if info["reason"] in RESTRICTION_REASONS}
+    pending = [day for day in queue if day not in restricted]
+    if resume_restricted_date is not None:
+        if resume_restricted_date not in restricted:
+            raise ValueError("requested date is not a restricted unresolved date")
+        pending.insert(0, resume_restricted_date)
+    last_successful_query_date = state.get("last_successful_query_date")
 
-    pending = []
-    last_successful_query_date = None
-
-    if state_path.exists():
-        try:
-            state = json.loads(state_path.read_text())
-
-            previous_failed = state.get("failed_dates_carryover", {})
-            for d, info in previous_failed.items():
-                reason = info.get("reason") or info.get("type") or ""
-                if reason in {"OUT_OF_SUBSCRIPTION_DATE_RANGE", "PLAN_NOT_AVAILABLE"}:
-                    continue
-                pending.append(d)
-
-            last_successful_query_date = state.get("last_successful_query_date")
-        except Exception:
-            pass
-
-    latest_disc_date = get_latest_disc_date(raw_path)
-
-    candidates = []
-    for d in [latest_disc_date, last_successful_query_date]:
-        if d:
-            try:
-                candidates.append(datetime.fromisoformat(d).date())
-            except Exception:
-                pass
-
-    if candidates:
-        start = max(candidates) + timedelta(days=1)
-    else:
-        start = datetime.fromisoformat("2024-04-05").date()
+    # Once a checkpoint exists, a CSV written before a failed state update
+    # must not advance the next run. Legacy stores may have only the CSV.
+    if not state_path.exists():
+        last_successful_query_date = get_latest_disc_date(raw_path)
+    start = (
+        date.fromisoformat(last_successful_query_date) + timedelta(days=1)
+        if last_successful_query_date
+        else date(2024, 4, 5)
+    )
 
     incremental = []
     d = start
     while d <= today:
-        incremental.append(d.isoformat())
+        if d.isoformat() not in restricted:
+            incremental.append(d.isoformat())
         d += timedelta(days=1)
 
     seen = set()
@@ -270,7 +279,7 @@ def build_target_dates(raw_path: Path, state_path: Path):
     return result
 
 
-def main():
+def main(*, resume_restricted_date=None):
     load_env_file(PROJECT_DIR / ".env")
 
     api_key = os.getenv("JQUANTS_API_KEY")
@@ -292,7 +301,13 @@ def main():
     universe["ticker"] = universe["ticker"].astype(str)
     usable = set(universe["ticker"])
 
-    target_dates = build_target_dates(raw_out, state_out)
+    previous = json.loads(state_out.read_text()) if state_out.exists() else {}
+    checkpoint = previous.get("last_successful_query_date")
+    if not state_out.exists():
+        checkpoint = get_latest_disc_date(raw_out)
+    target_dates = build_target_dates(
+        raw_out, state_out, resume_restricted_date=resume_restricted_date
+    )
 
     max_dates_per_run = int(os.getenv("JQUANTS_FIN_SUMMARY_MAX_DATES_PER_RUN", "20"))
     target_dates = target_dates[:max_dates_per_run]
@@ -355,7 +370,7 @@ def main():
         for r in records:
             r = dict(r)
             r["query_date"] = target_date
-            r["ticker"] = normalize_code_to_ticker(r.get("Code", ""))
+            r["ticker"] = normalize_code_to_ticker(r["Code"])
             if r["ticker"] in usable:
                 all_rows.append(r)
                 usable_added += 1
@@ -371,30 +386,33 @@ def main():
     else:
         df = new_df
 
-    if len(df):
-        dedupe_keys = [c for c in ["DiscNo", "Code", "DiscDate", "DocType"] if c in df.columns]
-        if dedupe_keys:
-            df = df.drop_duplicates(dedupe_keys)
-        df.to_csv(raw_out, index=False)
-    else:
-        pd.DataFrame().to_csv(raw_out, index=False)
+    successful_query_dates = [d for d, result in run_results.items() if result["ok"]]
+    if not new_df.empty:
+        keys = [c for c in ["DiscNo", "Code", "DiscDate", "DocType"] if c in df.columns]
+        if keys:
+            df = df.drop_duplicates(keys)
 
     got = set(df["ticker"].astype(str)) if len(df) and "ticker" in df.columns else set()
+    if successful_query_dates:
+        # Bootstrap the pre-run cursor before publishing new rows to a legacy store.
+        if not state_out.exists() and not new_df.empty:
+            with atomic_output(state_out) as path:
+                path.write_text(json.dumps({"last_successful_query_date": checkpoint}))
+        if not new_df.empty:
+            with atomic_output(raw_out) as path:
+                df.to_csv(path, index=False)
+        coverage = universe.copy()
+        coverage["has_any_financial_summary"] = coverage["ticker"].isin(got)
+        with atomic_output(coverage_out) as path:
+            coverage.to_csv(path, index=False)
 
-    coverage = universe.copy()
-    coverage["has_any_financial_summary"] = coverage["ticker"].isin(got)
-    coverage.to_csv(coverage_out, index=False)
-
-    failed_dates_carryover = {}
-    for d, info in failed_dates.items():
-        reason = info.get("reason")
-        if reason not in {"OUT_OF_SUBSCRIPTION_DATE_RANGE", "PLAN_NOT_AVAILABLE"}:
-            failed_dates_carryover[d] = info
-
-    successful_query_dates = [
-        d for d, r in run_results.items()
-        if r.get("ok") is True
-    ]
+    # Unattempted dates survive the run limit and early termination. Clear an
+    # entry only after the complete day's required CSV writes have succeeded.
+    failed_dates_carryover = recovery_queue(previous)
+    failed_dates_carryover.update(failed_dates)
+    failed_dates_carryover.update(skipped_dates)
+    for day in successful_query_dates:
+        failed_dates_carryover.pop(day, None)
 
     state = {
         "endpoint": "/v2/fins/summary",
@@ -404,7 +422,9 @@ def main():
         "store_dir": str(store),
         "target_dates_last_run": target_dates,
         "successful_query_dates_last_run": successful_query_dates,
-        "last_successful_query_date": max(successful_query_dates) if successful_query_dates else None,
+        "last_successful_query_date": max(
+            filter(None, [checkpoint, *successful_query_dates]), default=None
+        ),
         "rows_added_last_run_before_dedup": int(len(new_df)),
         "rows_saved_total": int(len(df)),
         "unique_tickers_saved": int(len(got)),
@@ -424,10 +444,14 @@ def main():
         "coverage_output": str(coverage_out),
         "api_key_status": "PRESENT",
         "secret_included": False,
-        "note": "Only raw J-Quants fields are saved. No PER/PBR/ROE/margins/growth/yield are calculated.",
+        "note": (
+            "Only raw J-Quants fields are saved. "
+            "No PER/PBR/ROE/margins/growth/yield are calculated."
+        ),
     }
 
-    state_out.write_text(json.dumps(state, ensure_ascii=False, indent=2))
+    with atomic_output(state_out) as path:
+        path.write_text(json.dumps(state, ensure_ascii=False, indent=2))
 
     with run_log_out.open("a") as f:
         f.write(json.dumps(state, ensure_ascii=False) + "\n")
@@ -447,4 +471,10 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--resume-restricted-date",
+        metavar="YYYY-MM-DD",
+        help="Retry one restricted unresolved date first, for this invocation only.",
+    )
+    main(resume_restricted_date=parser.parse_args().resume_restricted_date)
