@@ -61,6 +61,7 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
+from jp_stock_analysis.data.price_transaction import atomic_file
 from jp_stock_analysis.errors import ProviderError
 from jp_stock_analysis.schemas import CompanyMetadata, FinancialStatement, PriceBar
 
@@ -151,9 +152,42 @@ def _first_value(row: dict[str, Any], names: tuple[str, ...]) -> Any:
 
 def _normalize_jquants_code(value: Any) -> str:
     code = str(value or "").strip()
-    if len(code) == 5 and code.endswith("0") and code[:4].isdigit():
+    if len(code) == 5 and code.endswith("0") and code[:4].isascii() and code[:4].isalnum():
         return code[:4]
     return code
+
+
+def _validate_date_rows(rows, day, *, raw):
+    from jp_stock_analysis.errors import DataValidationError
+    from jp_stock_analysis.validation.jquants_daily_bars import _validate_bar, map_daily_bar_row
+
+    if not isinstance(rows, list):
+        raise ProviderError("invalid daily bars records")
+    bars = []
+    for row in rows:
+        if not isinstance(row, dict):
+            raise ProviderError("invalid daily bars record")
+        try:
+            mapped = map_daily_bar_row(row)
+            _validate_bar(mapped)
+            if mapped["date"] != day.isoformat():
+                raise ProviderError("unexpected daily bar date")
+            if not raw and mapped["close"] is not None:
+                bars.append(
+                    PriceBar(
+                        ticker=mapped["ticker"],
+                        date=day,
+                        open=mapped["open"],
+                        high=mapped["high"],
+                        low=mapped["low"],
+                        close=mapped["close"],
+                        adjusted_close=mapped["adj_close"],
+                        volume=mapped["volume"],
+                    )
+                )
+        except (DataValidationError, ValueError, OverflowError) as exc:
+            raise ProviderError(f"invalid daily bars record: {exc}") from exc
+    return rows if raw else bars
 
 
 def _map_daily_quote(row: dict[str, Any], ticker: str) -> PriceBar | None:
@@ -242,9 +276,7 @@ class JQuantsProvider:
         self.cache_dir = Path(cache_dir)
         self.live = live
         self._api_key = api_key if api_key is not None else os.environ.get(ENV_API_KEY)
-        self.base_url = (
-            base_url or os.environ.get(ENV_BASE_URL) or DEFAULT_BASE_URL
-        ).rstrip("/")
+        self.base_url = (base_url or os.environ.get(ENV_BASE_URL) or DEFAULT_BASE_URL).rstrip("/")
         self.api_version = (
             api_version or os.environ.get(ENV_API_VERSION) or DEFAULT_API_VERSION
         ).strip("/")
@@ -300,6 +332,7 @@ class JQuantsProvider:
         target_date: date | str,
         *,
         allow_network: bool = False,
+        refresh_empty_cache: bool = False,
     ) -> list[PriceBar]:
         """Fetch/cache all daily bars for one trading date.
 
@@ -311,15 +344,13 @@ class JQuantsProvider:
         day = _to_date(target_date)
         if day is None:
             raise ProviderError(f"invalid J-Quants date query: {target_date!r}")
-        rows = self._load_rows_by_date(
-            "daily_quotes", day, allow_network=allow_network
+        bars = self._load_rows_by_date(
+            "daily_quotes",
+            day,
+            allow_network=allow_network,
+            raw=False,
+            refresh_empty_cache=refresh_empty_cache,
         )
-        bars = [
-            bar
-            for row in rows
-            if (bar := _map_daily_quote(row, _normalize_jquants_code(row.get("Code"))))
-            is not None
-        ]
         bars.sort(key=lambda bar: (bar.ticker, bar.date))
         return bars
 
@@ -328,6 +359,7 @@ class JQuantsProvider:
         target_date: date | str,
         *,
         allow_network: bool = False,
+        refresh_empty_cache: bool = False,
     ) -> list[dict[str, Any]]:
         """Fetch/cache raw daily-bar rows for one date through the provider path.
 
@@ -338,7 +370,13 @@ class JQuantsProvider:
         day = _to_date(target_date)
         if day is None:
             raise ProviderError(f"invalid J-Quants date query: {target_date!r}")
-        return self._load_rows_by_date("daily_quotes", day, allow_network=allow_network)
+        return self._load_rows_by_date(
+            "daily_quotes",
+            day,
+            allow_network=allow_network,
+            raw=True,
+            refresh_empty_cache=refresh_empty_cache,
+        )
 
     def get_statements(self, ticker: str) -> list[FinancialStatement]:
         rows = self._load_rows("statements", ticker, {})
@@ -418,25 +456,31 @@ class JQuantsProvider:
         target_date: date,
         *,
         allow_network: bool,
-    ) -> list[dict[str, Any]]:
+        raw: bool,
+        refresh_empty_cache: bool,
+    ) -> list:
         path = self.date_cache_path(dataset, target_date)
         if path.exists():
             try:
                 rows = json.loads(path.read_text(encoding="utf-8"))
-            except json.JSONDecodeError as exc:
-                raise ProviderError(f"invalid J-Quants cache file {path}: {exc}") from exc
-            if not isinstance(rows, list):
-                raise ProviderError(f"invalid J-Quants cache file {path}: expected a JSON list")
-            return rows
+                result = _validate_date_rows(rows, target_date, raw=raw)
+                if rows or not (allow_network and refresh_empty_cache):
+                    return result
+            except (ValueError, ProviderError) as exc:
+                if not allow_network:
+                    raise ProviderError(f"invalid J-Quants cache file {path}: {exc}") from exc
+                # Replace only this date, and only after a complete validated response.
         if not allow_network:
             raise ProviderError(
                 f"no cached J-Quants {dataset} data for {target_date.isoformat()} "
                 f"(expected {path}); date mode never fetches unless --allow-network is set."
             )
         rows = self._fetch_rows_by_query(dataset, {"date": target_date.isoformat()})
+        result = _validate_date_rows(rows, target_date, raw=raw)
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(rows, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        return rows
+        with atomic_file(path) as temp:
+            temp.write_text(json.dumps(rows, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        return result
 
     def _fetch_rows(self, dataset: str, code: str, params: dict[str, Any]) -> list[dict[str, Any]]:
         query = {"code": code, **{k: v for k, v in params.items() if v}}
@@ -453,6 +497,7 @@ class JQuantsProvider:
         legacy_rows_key = _DATASETS[dataset][1]
         rows: list[dict[str, Any]] = []
         pagination_key: str | None = None
+        seen = set()
         while True:
             query = {k: v for k, v in query_params.items() if v}
             if pagination_key:
@@ -465,7 +510,25 @@ class JQuantsProvider:
                 raise ProviderError(_describe_http_error(url, exc)) from exc
             except OSError as exc:
                 raise ProviderError(f"J-Quants request failed for {url}: {exc}") from exc
-            rows.extend(_rows_from_payload(payload, legacy_rows_key))
+            if dataset == "daily_quotes":
+                if not isinstance(payload, dict):
+                    raise ProviderError("invalid daily bars response")
+                page = payload.get(V2_ROWS_KEY, payload.get(legacy_rows_key))
+                if not isinstance(page, list) or any(not isinstance(row, dict) for row in page):
+                    raise ProviderError("invalid daily bars records")
+                if "pagination_key" in payload:
+                    key = payload["pagination_key"]
+                    if (
+                        not isinstance(key, str)
+                        or not key.strip()
+                        or key in seen
+                        or len(seen) >= 99
+                    ):
+                        raise ProviderError("invalid daily bars continuation or page limit")
+                    seen.add(key)
+                rows.extend(page)
+            else:
+                rows.extend(_rows_from_payload(payload, legacy_rows_key))
             pagination_key = payload.get("pagination_key")
             if not pagination_key:
                 return rows
@@ -534,8 +597,7 @@ def _describe_http_error(url: str, exc: urllib.error.HTTPError) -> str:
             f"Server response: {body or '(empty)'}"
         )
     return (
-        f"J-Quants request failed (HTTP {exc.code}) at {url}. "
-        f"Server response: {body or '(empty)'}"
+        f"J-Quants request failed (HTTP {exc.code}) at {url}. Server response: {body or '(empty)'}"
     )
 
 

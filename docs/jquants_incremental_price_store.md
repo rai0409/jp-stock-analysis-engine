@@ -95,3 +95,22 @@ The TOPIX1000 universe file is a fixed selected universe unless you supply a
 point-in-time membership file. That creates survivor-bias risk for historical
 research. The collector solves local price retention and adjusted-close
 integrity; it does not by itself make a backtest point-in-time-valid.
+
+The adjusted-close CSV, fetch state, coverage and eligibility reports share one
+immutable generation. See [daily price store publication and recovery](jquants_daily_bars_pipeline.md#日足ストアの公開復旧)
+for locking, migration, snapshot reads and disk requirements. A bare three-column
+CSV has no price-field provenance. Preserve it until every old key can be
+replayed in the selected field, or restore its matching state from a backup.
+
+For date acquisition, validate the query date and the normalized ticker of every
+record before filtering to the universe. A malformed record fails the entire
+day and retains it for retry. Valid out-of-universe rows and no-trade rows
+without a quote can yield a successful query with no stored close. When a
+selected stock has a raw close but lacks the requested adjusted close, the day
+fails. A confirmed cache hit is reused; an invalid date cache can be replaced
+only by a complete, validated response with network access explicitly enabled.
+
+If a structurally valid cached response is stale or has no adjusted close for
+the requested stock, use a separate empty --cache-dir and explicitly request
+only the affected date with network access enabled. Keep the original cache
+for comparison. Cache-only collection never initiates this repair.

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import json
+import math
 import os
 import time
 from collections import Counter
@@ -15,7 +16,8 @@ from typing import Any, Protocol
 
 import pandas as pd
 
-from jp_stock_analysis.data.incremental_prices import load_universe_file
+from jp_stock_analysis.data import price_transaction as tx
+from jp_stock_analysis.data.incremental_prices import load_universe_file, validated_ticker
 from jp_stock_analysis.errors import DataValidationError, ProviderError
 
 DAILY_BARS_CSV = "prices_daily_bars.csv"
@@ -108,7 +110,11 @@ class _DailyBarsProvider(Protocol):
     api_version: str
 
     def fetch_daily_bar_rows_by_date(
-        self, target_date: date | str, *, allow_network: bool = False
+        self,
+        target_date: date | str,
+        *,
+        allow_network: bool = False,
+        refresh_empty_cache: bool = False,
     ) -> list[dict[str, Any]]: ...
 
 
@@ -127,7 +133,7 @@ class DailyBarsFetchResult:
 
 def normalize_jquants_code_to_ticker(code: str) -> str:
     token = str(code or "").strip()
-    if len(token) == 5 and token.endswith("0") and token[:4].isdigit():
+    if len(token) == 5 and token.endswith("0") and token[:4].isascii() and token[:4].isalnum():
         return token[:4]
     if token.isdigit() and len(token) < 4:
         return token.zfill(4)
@@ -194,6 +200,30 @@ def _flag_value(value: object) -> str:
     return token
 
 
+def _validate_bar(row):
+    day = row["date"]
+    if not isinstance(day, str) or date.fromisoformat(day).isoformat() != day:
+        raise DataValidationError("invalid daily bar date")
+    validated_ticker(row["ticker"])
+    values = {}
+    for column in NUMERIC_COLUMNS:
+        value = row.get(column)
+        if value in (None, ""):
+            continue
+        number = _to_float(value)
+        if number is None or not math.isfinite(number) or number < 0:
+            raise DataValidationError("invalid daily bar number")
+        if number == 0 and column not in ("volume", "adj_volume", "turnover_value"):
+            raise DataValidationError("invalid zero daily bar price or factor")
+        values[column] = number
+    for prefix in ("", "adj_"):
+        high, low = values.get(prefix + "high"), values.get(prefix + "low")
+        for name in ("low", "open", "close", "high"):
+            n = values.get(prefix + name)
+            if n is not None and ((high is not None and n > high) or (low is not None and n < low)):
+                raise DataValidationError("inconsistent daily bar OHLC")
+
+
 def map_daily_bar_row(row: dict[str, object]) -> dict[str, object]:
     mapped: dict[str, object] = {}
     day = _to_date_string(_first_value(row, _FIELD_CANDIDATES["date"]))
@@ -204,7 +234,10 @@ def map_daily_bar_row(row: dict[str, object]) -> dict[str, object]:
     mapped["ticker"] = ticker
     mapped["date"] = day
     for column in NUMERIC_COLUMNS:
-        mapped[column] = _to_float(_first_value(row, _FIELD_CANDIDATES[column]))
+        original = _first_value(row, _FIELD_CANDIDATES[column])
+        mapped[column] = _to_float(original)
+        if original is not None and mapped[column] is None:
+            raise DataValidationError("invalid daily bar numeric field")
     mapped["upper_limit_flag"] = _flag_value(
         _first_value(row, _FIELD_CANDIDATES["upper_limit_flag"])
     )
@@ -226,9 +259,19 @@ def load_daily_bars_csv(path: str | Path) -> list[dict[str, object]]:
     if not p.is_file():
         return []
     with p.open(encoding="utf-8-sig", newline="") as handle:
-        rows = list(csv.DictReader(handle))
-    if rows and list(rows[0].keys()) != OUTPUT_COLUMNS:
-        raise DataValidationError(f"daily bars CSV must have columns {OUTPUT_COLUMNS}")
+        reader = csv.DictReader(handle, strict=True)
+        if reader.fieldnames != OUTPUT_COLUMNS:
+            raise DataValidationError("invalid daily bars CSV header")
+        rows = list(reader)
+    seen = set()
+    for row in rows:
+        if None in row or None in row.values():
+            raise DataValidationError("invalid daily bars CSV width")
+        _validate_bar(row)
+        key = (row["date"], normalize_jquants_code_to_ticker(row["ticker"]))
+        if key in seen:
+            raise DataValidationError("duplicate daily bars key")
+        seen.add(key)
     return rows
 
 
@@ -240,7 +283,7 @@ def merge_daily_bars(
         ticker = normalize_jquants_code_to_ticker(str(row.get("ticker", "")))
         day = str(row.get("date", "")).strip()
         if not ticker or not day:
-            continue
+            raise DataValidationError("daily bar row missing key")
         normalized = {column: row.get(column, "") for column in OUTPUT_COLUMNS}
         normalized["ticker"] = ticker
         normalized["date"] = day
@@ -248,7 +291,43 @@ def merge_daily_bars(
     return [deduped[key] for key in sorted(deduped)]
 
 
+def _validate_store(directory):
+    csv_path = directory / DAILY_BARS_CSV
+    rows = load_daily_bars_csv(csv_path)
+    path = directory / DAILY_BARS_STATE
+    if path.exists():
+        state = json.loads(path.read_text())
+        summary = summarize_daily_bars(rows)
+        if not csv_path.exists() or any(state.get(k) != v for k, v in summary.items()):
+            raise DataValidationError("daily bars CSV and state disagree")
+        last = state.get("last_successful_date")
+        if (
+            last
+            and last not in {r["date"] for r in rows}
+            and last not in state.get("empty_dates", [])
+            and last not in state.get("no_universe_rows", [])
+        ):
+            raise DataValidationError("daily bars checkpoint lacks evidence")
+
+
 def write_daily_bars_csv(rows: Sequence[dict[str, object]], path: str | Path) -> None:
+    path = Path(path)
+    if path.name == DAILY_BARS_CSV:
+        with tx.transaction(path.parent, tx.BARS, _validate_store) as stage:
+            if (stage / DAILY_BARS_STATE).exists():
+                raise DataValidationError("use acquisition writer for a checkpointed store")
+            merged = merge_daily_bars(load_daily_bars_csv(stage / path.name), rows)
+            _write_rows(merged, stage / path.name)
+            for name in (QUALITY_REPORT, FIELD_COVERAGE_REPORT):
+                (stage / name).unlink(missing_ok=True)
+    else:
+        tx.reject_store_output(path)
+        path = path.resolve()
+        with tx.writer_lock(path.parent, "." + path.name), tx.atomic_file(path) as temp:
+            _write_rows(merge_daily_bars(load_daily_bars_csv(path), rows), temp)
+
+
+def _write_rows(rows: Sequence[dict[str, object]], path: str | Path) -> None:
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     with p.open("w", encoding="utf-8", newline="") as handle:
@@ -258,6 +337,13 @@ def write_daily_bars_csv(rows: Sequence[dict[str, object]], path: str | Path) ->
             writer.writerow(
                 {column: _format_value(row.get(column, "")) for column in OUTPUT_COLUMNS}
             )
+
+    saved = load_daily_bars_csv(p)
+    if len(saved) != len(rows) or any(
+        any(row[col] != _format_value(expected[col]) for col in OUTPUT_COLUMNS)
+        for row, expected in zip(saved, rows, strict=True)
+    ):
+        raise DataValidationError("incomplete staged daily bars CSV")
 
 
 def summarize_daily_bars(rows: Sequence[dict[str, object]]) -> dict[str, object]:
@@ -293,6 +379,7 @@ def _fetch_rows_with_retry(
     day: date,
     *,
     allow_network: bool,
+    refresh_empty_cache: bool,
     max_retries: int,
     sleep_seconds: float,
     sleep_fn: Callable[[float], None],
@@ -302,6 +389,10 @@ def _fetch_rows_with_retry(
     wait = sleep_seconds
     while True:
         try:
+            if refresh_empty_cache:
+                return provider.fetch_daily_bar_rows_by_date(
+                    day, allow_network=allow_network, refresh_empty_cache=True
+                )
             return provider.fetch_daily_bar_rows_by_date(day, allow_network=allow_network)
         except ProviderError as exc:
             if not _is_rate_limit_error(exc) or attempt >= max_retries:
@@ -326,6 +417,7 @@ def fetch_jquants_daily_bars_incremental(
     start_date: str | date,
     end_date: str | date,
     allow_network: bool = False,
+    expect_trading_day: bool = False,
     sleep_seconds: float = 90.0,
     max_retries: int = 2,
     sleep_fn: Callable[[float], None] = time.sleep,
@@ -334,66 +426,109 @@ def fetch_jquants_daily_bars_incremental(
         raise DataValidationError("fetch-jquants-daily-bars-incremental requires --allow-network")
     start = start_date if isinstance(start_date, date) else date.fromisoformat(str(start_date))
     end = end_date if isinstance(end_date, date) else date.fromisoformat(str(end_date))
+    if expect_trading_day and start != end:
+        raise DataValidationError("expected trading day requires a single date")
     universe = set(load_universe_file(universe_file))
     store = Path(store_dir)
     output_file = store / DAILY_BARS_CSV
     state_file = store / DAILY_BARS_STATE
-    existing = load_daily_bars_csv(output_file)
-    existing_keys = {(str(row.get("date")), str(row.get("ticker"))) for row in existing}
-    new_rows: list[dict[str, object]] = []
-    failed_dates: dict[str, str] = {}
-    retry_events: list[dict[str, object]] = []
-    empty_dates: list[str] = []
-    successful_dates: list[str] = []
+    with tx.transaction(store, tx.BARS, _validate_store) as stage:
+        existing = load_daily_bars_csv(stage / DAILY_BARS_CSV)
+        existing_keys = {(str(row.get("date")), str(row.get("ticker"))) for row in existing}
+        new_rows: list[dict[str, object]] = []
+        failed_dates: dict[str, str] = {}
+        retry_events: list[dict[str, object]] = []
+        empty_dates: list[str] = []
+        successful_dates: list[str] = []
 
-    for day in _date_range_weekdays(start, end):
-        day_key = day.isoformat()
-        try:
-            raw_rows = _fetch_rows_with_retry(
-                provider,
-                day,
-                allow_network=allow_network,
-                max_retries=max_retries,
-                sleep_seconds=sleep_seconds,
-                sleep_fn=sleep_fn,
-                retry_events=retry_events,
-            )
-            if not raw_rows:
-                empty_dates.append(day_key)
+        previous = (
+            json.loads((stage / DAILY_BARS_STATE).read_text())
+            if (stage / DAILY_BARS_STATE).exists()
+            else {}
+        )
+        failures = dict(previous.get("failed_dates", {}))
+        empty = set(previous.get("empty_dates", []))
+        pending_empty = set(previous.get("pending_empty_dates", []))
+        outside = set(previous.get("no_universe_rows", []))
+        for day in _date_range_weekdays(start, end):
+            day_key = day.isoformat()
+            try:
+                raw_rows = _fetch_rows_with_retry(
+                    provider,
+                    day,
+                    allow_network=allow_network,
+                    refresh_empty_cache=expect_trading_day and day_key in empty,
+                    max_retries=max_retries,
+                    sleep_seconds=sleep_seconds,
+                    sleep_fn=sleep_fn,
+                    retry_events=retry_events,
+                )
+                if not isinstance(raw_rows, list) or any(not isinstance(r, dict) for r in raw_rows):
+                    raise DataValidationError("invalid daily bars response")
+                if not raw_rows:
+                    outside.discard(day_key)
+                    if expect_trading_day or day_key in pending_empty:
+                        pending_empty.add(day_key)
+                        failed_dates[day_key] = "unconfirmed empty daily bars response"
+                    empty_dates.append(day_key)
+                    successful_dates.append(day_key)
+                    continue
+                batch = []
+                for raw in raw_rows:
+                    mapped = map_daily_bar_row(raw)
+                    _validate_bar(mapped)
+                    if mapped["date"] != day_key:
+                        raise DataValidationError("unexpected daily bar date")
+                    if mapped["ticker"] in universe:
+                        batch.append(mapped)
+                pending_empty.discard(day_key)
+                new_rows.extend(batch)
+                if not batch:
+                    outside.add(day_key)
+                else:
+                    outside.discard(day_key)
                 successful_dates.append(day_key)
+            except (ProviderError, DataValidationError, ValueError) as exc:
+                failed_dates[day_key] = str(exc)
                 continue
-            for raw in raw_rows:
-                mapped = map_daily_bar_row(raw)
-                if mapped["ticker"] in universe:
-                    new_rows.append(mapped)
-            successful_dates.append(day_key)
-        except (ProviderError, DataValidationError, ValueError) as exc:
-            failed_dates[day_key] = str(exc)
-            continue
-        if day != end and sleep_seconds > 0:
-            sleep_fn(sleep_seconds)
+            if day != end and sleep_seconds > 0:
+                sleep_fn(sleep_seconds)
 
-    combined = merge_daily_bars(existing, new_rows)
-    write_daily_bars_csv(combined, output_file)
-    summary = summarize_daily_bars(combined)
-    after_keys = {(str(row.get("date")), str(row.get("ticker"))) for row in combined}
-    added = len(after_keys - existing_keys)
-    state = {
-        "generated_at": _utc_now(),
-        "last_successful_date": max(successful_dates) if successful_dates else None,
-        "date_min": summary["date_min"],
-        "date_max": summary["date_max"],
-        "rows": summary["rows"],
-        "tickers": summary["tickers"],
-        "failed_dates": failed_dates,
-        "empty_dates": empty_dates,
-        "retry_events": retry_events,
-        "universe_file": str(universe_file),
-        "output_file": str(output_file),
-        "api_key_status": "PRESENT" if os.environ.get("JQUANTS_API_KEY") else "MISSING",
-        "secret_included": False,
-    }
-    state_file.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        combined = merge_daily_bars(existing, new_rows)
+        for report_name in (QUALITY_REPORT, FIELD_COVERAGE_REPORT):
+            (stage / report_name).unlink(missing_ok=True)
+        _write_rows(combined, stage / DAILY_BARS_CSV)
+        for day_key in successful_dates:
+            failures.pop(day_key, None)
+        failures.update(failed_dates)
+        empty.difference_update(successful_dates)
+        empty.update(empty_dates)
+        summary = summarize_daily_bars(combined)
+        after_keys = {(str(row.get("date")), str(row.get("ticker"))) for row in combined}
+        added = len(after_keys - existing_keys)
+        state = {
+            "generated_at": _utc_now(),
+            "last_successful_date": max(
+                filter(None, [previous.get("last_successful_date"), *successful_dates]),
+                default=None,
+            ),
+            "date_min": summary["date_min"],
+            "date_max": summary["date_max"],
+            "rows": summary["rows"],
+            "tickers": summary["tickers"],
+            "failed_dates": failures,
+            "empty_dates": sorted(empty),
+            "pending_empty_dates": sorted(pending_empty),
+            "no_universe_rows": sorted(outside),
+            "retry_events": retry_events,
+            "universe_file": str(universe_file),
+            "output_file": str(output_file),
+            "api_key_status": "PRESENT" if os.environ.get("JQUANTS_API_KEY") else "MISSING",
+            "secret_included": False,
+        }
+        (stage / DAILY_BARS_STATE).write_text(
+            json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
     return DailyBarsFetchResult(
         output_file=str(output_file),
         state_file=str(state_file),
@@ -580,23 +715,28 @@ def write_daily_bars_quality_reports(
 ) -> tuple[dict[str, object], dict[str, dict[str, object]]]:
     store = Path(store_dir)
     input_file = store / DAILY_BARS_CSV
-    rows = load_daily_bars_csv(input_file)
-    report, coverage = validate_daily_bars_quality(
-        rows,
-        universe_file=universe_file,
-        input_file=input_file,
-        adjusted_close_file=adjusted_close_file,
-    )
-    report_path = Path(output_report) if output_report else store / QUALITY_REPORT
-    coverage_path = (
-        Path(field_coverage_report) if field_coverage_report else store / FIELD_COVERAGE_REPORT
-    )
-    report_path.write_text(
-        json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-    )
-    coverage_path.write_text(
-        json.dumps(coverage, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-    )
+    with tx.transaction(store, tx.BARS, _validate_store) as stage:
+        rows = load_daily_bars_csv(stage / DAILY_BARS_CSV)
+        report, coverage = validate_daily_bars_quality(
+            rows,
+            universe_file=universe_file,
+            input_file=input_file,
+            adjusted_close_file=adjusted_close_file,
+        )
+        for name, obj in ((QUALITY_REPORT, report), (FIELD_COVERAGE_REPORT, coverage)):
+            (stage / name).write_text(json.dumps(obj, ensure_ascii=False, indent=2) + "\n")
+    # Explicit external reports are exports of the pinned result.
+    for name, path, obj in (
+        (QUALITY_REPORT, output_report, report),
+        (FIELD_COVERAGE_REPORT, field_coverage_report, coverage),
+    ):
+        if path is None or (
+            Path(path).parent.resolve() == store.resolve() and Path(path).name == name
+        ):
+            continue
+        tx.reject_store_output(path)
+        with tx.atomic_file(path) as temp:
+            temp.write_text(json.dumps(obj, ensure_ascii=False, indent=2) + "\n")
     return report, coverage
 
 
@@ -633,6 +773,7 @@ def build_daily_bars_analysis_features(
     min_average_turnover: float | None = None,
     include_partial_history: bool = False,
 ) -> pd.DataFrame:
+    tx.reject_store_output(output_file)
     df = pd.read_csv(daily_bars_file, dtype={"ticker": str})
     if df.empty:
         out = pd.DataFrame(columns=FEATURE_COLUMNS)

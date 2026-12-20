@@ -25,7 +25,8 @@ def validate(rows):
     if not days:
         raise ValueError("empty calendar")
     day = min(days)
-    while day <= max(days):
+    last = max(days)
+    while day <= last:
         if day not in days:
             raise ValueError("missing calendar date")
         day += timedelta(days=1)
@@ -60,7 +61,7 @@ def fetch_calendar():
     return rows
 
 
-def next_trading_day(after, today, cache_dir):
+def load_calendar(cache_dir):
     path = Path(cache_dir) / "trading_calendar_v2.json"
     rows = None
     try:
@@ -83,7 +84,12 @@ def next_trading_day(after, today, cache_dir):
             os.replace(temp, path)
         finally:
             temp.unlink(missing_ok=True)
-    days = validate(rows)
+    return validate(rows)
+
+
+def next_trading_day(after, today, cache_dir, *, days=None):
+    if days is None:
+        days = load_calendar(cache_dir)
     day = after + timedelta(days=1)
     while day <= today:
         if day > max(days):

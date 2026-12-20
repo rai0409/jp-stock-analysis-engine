@@ -20,6 +20,9 @@ tmp/
 
 # Local data / generated artifacts / logs
 data/
+!src/jp_stock_analysis/data/
+src/jp_stock_analysis/data/*
+!src/jp_stock_analysis/data/*.py
 logs/
 artifacts/
 topix_weight/

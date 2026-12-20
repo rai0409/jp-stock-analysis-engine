@@ -41,6 +41,7 @@ from datetime import date
 from pathlib import Path
 from typing import Literal, Protocol
 
+from jp_stock_analysis.data.price_transaction import atomic_file, reject_store_output
 from jp_stock_analysis.errors import DataValidationError
 from jp_stock_analysis.schemas import PriceBar
 
@@ -144,7 +145,8 @@ def export_jquants_prices_csv(
 
     out_path = Path(output_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    with out_path.open("w", encoding="utf-8", newline="") as handle:
+    reject_store_output(out_path)
+    with atomic_file(out_path) as temp, temp.open("w", encoding="utf-8", newline="") as handle:
         writer = csv.writer(handle, lineterminator="\n")
         writer.writerow(["ticker", "date", "close"])
         for ticker, day, value in rows:

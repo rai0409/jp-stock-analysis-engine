@@ -80,11 +80,11 @@ def test_code_normalization_rules():
 
 
 def test_merge_avoids_duplicate_ticker_date_rows(tmp_path):
-    first = map_daily_bar_row(_row(adj_close=100.0))
-    second = map_daily_bar_row(_row(adj_close=101.0))
+    first = map_daily_bar_row(_row(adj_close=4070.0))
+    second = map_daily_bar_row(_row(adj_close=4071.0))
     merged = merge_daily_bars([first], [second])
     assert len(merged) == 1
-    assert merged[0]["adj_close"] == 101.0
+    assert merged[0]["adj_close"] == 4071.0
     out = tmp_path / "bars.csv"
     write_daily_bars_csv(merged, out)
     assert list(csv.DictReader(out.open(encoding="utf-8")))  # schema-readable
