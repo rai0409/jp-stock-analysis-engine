@@ -168,7 +168,7 @@ def test_save_failure(monkeypatch, store):
     with pytest.raises(OSError):
         daily.main()
     assert state(store) == historic
-    assert daily.build_target_dates(store / daily.RAW_NAME, store / daily.STATE_NAME)[0] == NEXT
+    assert daily.build_target_dates(state(store))[0] == NEXT
 
 
 @pytest.mark.parametrize("failed_file", [daily.COVERAGE_NAME, daily.STATE_NAME])
@@ -181,7 +181,7 @@ def test_publish_failure_replays_entire_window(monkeypatch, store, failed_file):
     replace = Path.replace
 
     def fail_at_publish(source, target):
-        if target.name == failed_file:
+        if target.parent.name.startswith(".financial-stage-") and target.name == failed_file:
             raise OSError("simulated replacement failure")
         return replace(source, target)
 
