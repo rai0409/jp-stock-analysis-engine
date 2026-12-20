@@ -38,10 +38,14 @@ def test_unchanged_coverage_and_recovery(monkeypatch, store, case):
                     return cls(2024, 4, 5, 23, tzinfo=tz)
 
             patch.setattr(daily, "datetime", EndOfDay)
-        calls = replies(patch, [http_error(403 if case == "restricted" else 500, "")])
+        calls = replies(
+            patch,
+            [http_error(403 if case == "restricted" else 500, "")]
+            * (1 if case == "restricted" else 3),
+        )
         daily.main()
     failed = case not in {"limit_zero", "no_targets"}
-    assert len(calls) == int(failed)
+    assert len(calls) == (1 if case == "restricted" else 3) * int(failed)
     assert (store / fs.RAW).read_bytes() == old_raw
     assert (store / fs.COVERAGE).read_bytes() == old_coverage
     assert state(store)["successful_query_dates_last_run"] == []
@@ -58,7 +62,7 @@ def test_unchanged_coverage_and_recovery(monkeypatch, store, case):
 @pytest.mark.parametrize("empty", [True, False])
 def test_initial_coverage(monkeypatch, store, empty):
     monkeypatch.setenv("JQUANTS_FIN_SUMMARY_MAX_DATES_PER_RUN", "1")
-    replies(monkeypatch, [{"data": []} if empty else http_error(500, "")])
+    replies(monkeypatch, [{"data": []} if empty else http_error(500, "")] * 3)
     daily.main()
     assert (store / fs.COVERAGE).exists() == empty
     assert state(store)["coverage_missing_count"] == (1 if empty else None)
