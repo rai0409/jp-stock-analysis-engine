@@ -3,7 +3,7 @@ import http.client
 import json
 import os
 import re
-import shutil
+import sys
 import tempfile
 import time
 import urllib.error
@@ -14,6 +14,12 @@ from pathlib import Path
 from urllib.parse import urlencode
 
 import pandas as pd
+
+# Support direct script execution from an uninstalled checkout.
+if __name__ == "__main__" or __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from jp_stock_analysis import financial_store as fs  # noqa: E402
 
 PROJECT_DIR = Path(
     os.getenv(
@@ -32,9 +38,9 @@ UNIVERSE_FILE = Path(
 JST = timezone(timedelta(hours=9))
 
 MAX_PAGES = 100
-RAW_NAME = "financial_summary_raw.csv"
-COVERAGE_NAME = "financial_summary_coverage.csv"
-STATE_NAME = "financial_summary_auto_state.json"
+RAW_NAME = fs.RAW
+COVERAGE_NAME = fs.COVERAGE
+STATE_NAME = fs.STATE
 RUN_LOG_NAME = "financial_summary_auto_runs.jsonl"
 
 
@@ -63,9 +69,8 @@ def load_env_file(path: Path) -> None:
 def is_writable_dir(path: Path) -> bool:
     try:
         path.mkdir(parents=True, exist_ok=True)
-        test = path / ".write_test"
-        test.write_text("ok")
-        test.unlink()
+        with tempfile.TemporaryFile(dir=path):
+            pass
         return True
     except Exception:
         return False
@@ -78,22 +83,13 @@ def choose_store_dir() -> tuple[Path, str]:
         p = Path(raw).expanduser()
         if not p.parent.exists():
             continue
+        if os.path.lexists(p / fs.CURRENT) or any(os.path.lexists(p / n) for n in fs.FILES):
+            return p, "external"
         if is_writable_dir(p):
             return p, "external"
 
     LOCAL_STORE.mkdir(parents=True, exist_ok=True)
     return LOCAL_STORE, "local"
-
-
-def ensure_external_has_existing_data(store: Path, store_type: str) -> None:
-    if store_type != "external":
-        return
-
-    for name in [RAW_NAME, COVERAGE_NAME]:
-        src = LOCAL_STORE / name
-        dst = store / name
-        if src.exists() and not dst.exists():
-            shutil.copy2(src, dst)
 
 
 def normalize_code_to_ticker(code):
@@ -240,9 +236,8 @@ def recovery_queue(state):
     return queue
 
 
-def build_target_dates(raw_path: Path, state_path: Path, *, resume_restricted_date=None):
+def build_target_dates(state, *, resume_restricted_date=None):
     today = datetime.now(JST).date()
-    state = json.loads(state_path.read_text()) if state_path.exists() else {}
     queue = recovery_queue(state)
     restricted = {day for day, info in queue.items() if info["reason"] in RESTRICTION_REASONS}
     pending = [day for day in queue if day not in restricted]
@@ -252,10 +247,6 @@ def build_target_dates(raw_path: Path, state_path: Path, *, resume_restricted_da
         pending.insert(0, resume_restricted_date)
     last_successful_query_date = state.get("last_successful_query_date")
 
-    # Once a checkpoint exists, a CSV written before a failed state update
-    # must not advance the next run. Legacy stores may have only the CSV.
-    if not state_path.exists():
-        last_successful_query_date = get_latest_disc_date(raw_path)
     start = (
         date.fromisoformat(last_successful_query_date) + timedelta(days=1)
         if last_successful_query_date
@@ -290,27 +281,96 @@ def main(*, resume_restricted_date=None):
         raise SystemExit(f"universe file not found: {UNIVERSE_FILE}")
 
     store, store_type = choose_store_dir()
-    ensure_external_has_existing_data(store, store_type)
+    with fs.store_lock(store):
+        if (
+            store_type == "external"
+            and LOCAL_STORE.is_dir()
+            and store.resolve() != LOCAL_STORE.resolve()
+            and fs.current(store) is None
+            and not any((store / n).exists() for n in fs.FILES)
+        ):
+            with fs.snapshot(LOCAL_STORE) as seed:
+                source = fs.prepare(store, seed)
+        else:
+            source = fs.prepare(store, store)
+        with fs.staging_copy(store, source) as staging:
+            state = update(store, store_type, staging, api_key, resume_restricted_date)
+            fs.publish(store, staging)
+        try:
+            with (store / RUN_LOG_NAME).open("a") as stream:
+                stream.write(json.dumps(state, ensure_ascii=False) + "\n")
+        except OSError as exc:
+            raise OSError("financial generation published; run log append failed") from exc
 
-    raw_out = store / RAW_NAME
-    coverage_out = store / COVERAGE_NAME
-    state_out = store / STATE_NAME
-    run_log_out = store / RUN_LOG_NAME
+    print("\n== done ==")
+    for key in (
+        "store_type",
+        "store_dir",
+        "rows_added_last_run_before_dedup",
+        "rows_saved_total",
+        "unique_tickers_saved",
+        "coverage_missing_count",
+        "latest_disc_date_saved",
+        "failed_dates_count_last_run",
+        "failed_dates_carryover_count",
+        "skipped_dates_count_last_run",
+    ):
+        print(f"{key}:", state[key])
+    print("state:", store / STATE_NAME)
+
+
+def reconcile_disclosures(df, legacy_pending):
+    """Only collapse identical disclosures. Keep evidence for outstanding replays."""
+    keys = [c for c in ("DiscNo", "Code", "DiscDate", "DocType") if c in df.columns]
+    identity = df[keys].astype("string").fillna("")
+    repeated = identity.duplicated(keep=False)
+    if not repeated.any():
+        return df
+    # Existing CSV fields are text. Compare incoming values in that representation.
+    # query_date is request provenance, not part of the disclosure.
+    payloads = df.loc[repeated].drop(columns="query_date").astype("string").fillna("")
+    if payloads.drop_duplicates().duplicated(keys).any():
+        raise ValueError(
+            "conflicting financial rows for the same disclosure; "
+            "compare the prior snapshot and a separate replay before retrying"
+        )
+    keep = ~identity.duplicated() | df["query_date"].isin(legacy_pending)
+    return df.loc[keep]
+
+
+def update(store, store_type, staging, api_key, resume_restricted_date):
+    raw_out = staging / RAW_NAME
+    coverage_out = staging / COVERAGE_NAME
+    state_out = staging / STATE_NAME
 
     universe = pd.read_csv(UNIVERSE_FILE, dtype=str)
     universe["ticker"] = universe["ticker"].astype(str)
     usable = set(universe["ticker"])
 
-    previous = json.loads(state_out.read_text()) if state_out.exists() else {}
-    checkpoint = previous.get("last_successful_query_date")
-    if not state_out.exists():
-        checkpoint = get_latest_disc_date(raw_out)
-    target_dates = build_target_dates(
-        raw_out, state_out, resume_restricted_date=resume_restricted_date
+    existing = (
+        pd.read_csv(raw_out, dtype=str, keep_default_na=False)
+        if raw_out.exists()
+        else pd.DataFrame()
     )
+    previous = json.loads(state_out.read_text()) if state_out.exists() else {}
+    if not existing.empty and not state_out.exists():
+        # A raw row identifies a request to replay, not a completed page sequence.
+        if "query_date" not in existing or existing["query_date"].isna().any():
+            raise ValueError(
+                "missing legacy query_date; restore matching state or rebuild separately"
+            )
+        previous["failed_dates_carryover"] = {
+            fs.iso_day(day): {"reason": "RETRY_PENDING"}
+            for day in sorted(set(existing["query_date"]))
+        }
+        previous["legacy_raw_pending_dates"] = list(previous["failed_dates_carryover"])
+    checkpoint = previous.get("last_successful_query_date")
+    candidates = build_target_dates(previous, resume_restricted_date=resume_restricted_date)
 
     max_dates_per_run = int(os.getenv("JQUANTS_FIN_SUMMARY_MAX_DATES_PER_RUN", "20"))
-    target_dates = target_dates[:max_dates_per_run]
+    if max_dates_per_run < 0:
+        raise ValueError("negative financial date limit")
+    target_dates = candidates[:max_dates_per_run]
 
     all_rows = []
     failed_dates = {}
@@ -378,27 +438,23 @@ def main(*, resume_restricted_date=None):
         print("  raw_records:", len(records), "usable_added:", usable_added)
         time.sleep(20)
 
-    new_df = pd.DataFrame(all_rows)
+    new_df = pd.DataFrame(all_rows, dtype=object)
 
     if raw_out.exists():
-        old_df = pd.read_csv(raw_out, dtype=str)
-        df = pd.concat([old_df, new_df], ignore_index=True)
+        df = pd.concat([existing, new_df], ignore_index=True)
     else:
         df = new_df
 
     successful_query_dates = [d for d, result in run_results.items() if result["ok"]]
-    if not new_df.empty:
-        keys = [c for c in ["DiscNo", "Code", "DiscDate", "DocType"] if c in df.columns]
-        if keys:
-            df = df.drop_duplicates(keys)
+    legacy_before = set(previous.get("legacy_raw_pending_dates", []))
+    legacy_pending = legacy_before - set(successful_query_dates)
+    # The final replay can also be an empty day. Release its duplicate evidence.
+    if not new_df.empty or legacy_pending != legacy_before:
+        df = reconcile_disclosures(df, legacy_pending)
 
     got = set(df["ticker"].astype(str)) if len(df) and "ticker" in df.columns else set()
     if successful_query_dates:
-        # Bootstrap the pre-run cursor before publishing new rows to a legacy store.
-        if not state_out.exists() and not new_df.empty:
-            with atomic_output(state_out) as path:
-                path.write_text(json.dumps({"last_successful_query_date": checkpoint}))
-        if not new_df.empty:
+        if not new_df.empty or len(df) != len(existing):
             with atomic_output(raw_out) as path:
                 df.to_csv(path, index=False)
         coverage = universe.copy()
@@ -414,6 +470,12 @@ def main(*, resume_restricted_date=None):
     for day in successful_query_dates:
         failed_dates_carryover.pop(day, None)
 
+    new_checkpoint = max(filter(None, [checkpoint, *successful_query_dates]), default=None)
+    # A queued legacy date may jump ahead of incremental days outside this run's limit.
+    for day in candidates:
+        if new_checkpoint and day <= new_checkpoint and day not in run_results:
+            failed_dates_carryover.setdefault(day, {"reason": "RETRY_PENDING"})
+
     state = {
         "endpoint": "/v2/fins/summary",
         "query_mode": "date",
@@ -422,13 +484,11 @@ def main(*, resume_restricted_date=None):
         "store_dir": str(store),
         "target_dates_last_run": target_dates,
         "successful_query_dates_last_run": successful_query_dates,
-        "last_successful_query_date": max(
-            filter(None, [checkpoint, *successful_query_dates]), default=None
-        ),
+        "last_successful_query_date": new_checkpoint,
         "rows_added_last_run_before_dedup": int(len(new_df)),
         "rows_saved_total": int(len(df)),
         "unique_tickers_saved": int(len(got)),
-        "coverage_missing_count": int(len(usable - got)),
+        "coverage_missing_count": fs.coverage_missing_count(coverage_out, got),
         "latest_disc_date_saved": get_latest_disc_date(raw_out),
         "failed_dates_last_run": failed_dates,
         "failed_dates_count_last_run": int(len(failed_dates)),
@@ -440,8 +500,8 @@ def main(*, resume_restricted_date=None):
         "run_results": run_results,
         "subscription_start_detected": subscription_start,
         "subscription_end_detected": subscription_end,
-        "output": str(raw_out),
-        "coverage_output": str(coverage_out),
+        "output": str(store / RAW_NAME),
+        "coverage_output": str(store / COVERAGE_NAME),
         "api_key_status": "PRESENT",
         "secret_included": False,
         "note": (
@@ -450,24 +510,13 @@ def main(*, resume_restricted_date=None):
         ),
     }
 
+    if legacy_pending:
+        state["legacy_raw_pending_dates"] = sorted(legacy_pending)
+
     with atomic_output(state_out) as path:
         path.write_text(json.dumps(state, ensure_ascii=False, indent=2))
 
-    with run_log_out.open("a") as f:
-        f.write(json.dumps(state, ensure_ascii=False) + "\n")
-
-    print("\n== done ==")
-    print("store_type:", store_type)
-    print("store_dir:", store)
-    print("rows_added_last_run_before_dedup:", len(new_df))
-    print("rows_saved_total:", len(df))
-    print("unique_tickers_saved:", len(got))
-    print("coverage_missing_count:", len(usable - got))
-    print("latest_disc_date_saved:", state["latest_disc_date_saved"])
-    print("failed_dates_count_last_run:", len(failed_dates))
-    print("failed_dates_carryover_count:", len(failed_dates_carryover))
-    print("skipped_dates_count_last_run:", len(skipped_dates))
-    print("state:", state_out)
+    return state
 
 
 if __name__ == "__main__":
