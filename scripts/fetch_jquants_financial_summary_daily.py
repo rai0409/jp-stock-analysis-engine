@@ -319,6 +319,25 @@ def main(*, resume_restricted_date=None):
     print("state:", store / STATE_NAME)
 
 
+def reconcile_disclosures(df, legacy_pending):
+    """Only collapse identical disclosures. Keep evidence for outstanding replays."""
+    keys = [c for c in ("DiscNo", "Code", "DiscDate", "DocType") if c in df.columns]
+    identity = df[keys].astype("string").fillna("")
+    repeated = identity.duplicated(keep=False)
+    if not repeated.any():
+        return df
+    # Existing CSV fields are text. Compare incoming values in that representation.
+    # query_date is request provenance, not part of the disclosure.
+    payloads = df.loc[repeated].drop(columns="query_date").astype("string").fillna("")
+    if payloads.drop_duplicates().duplicated(keys).any():
+        raise ValueError(
+            "conflicting financial rows for the same disclosure; "
+            "compare the prior snapshot and a separate replay before retrying"
+        )
+    keep = ~identity.duplicated() | df["query_date"].isin(legacy_pending)
+    return df.loc[keep]
+
+
 def update(store, store_type, staging, api_key, resume_restricted_date):
     raw_out = staging / RAW_NAME
     coverage_out = staging / COVERAGE_NAME
@@ -328,7 +347,11 @@ def update(store, store_type, staging, api_key, resume_restricted_date):
     universe["ticker"] = universe["ticker"].astype(str)
     usable = set(universe["ticker"])
 
-    existing = pd.read_csv(raw_out, dtype=str) if raw_out.exists() else pd.DataFrame()
+    existing = (
+        pd.read_csv(raw_out, dtype=str, keep_default_na=False)
+        if raw_out.exists()
+        else pd.DataFrame()
+    )
     previous = json.loads(state_out.read_text()) if state_out.exists() else {}
     if not existing.empty and not state_out.exists():
         # A raw row identifies a request to replay, not a completed page sequence.
@@ -415,7 +438,7 @@ def update(store, store_type, staging, api_key, resume_restricted_date):
         print("  raw_records:", len(records), "usable_added:", usable_added)
         time.sleep(20)
 
-    new_df = pd.DataFrame(all_rows)
+    new_df = pd.DataFrame(all_rows, dtype=object)
 
     if raw_out.exists():
         df = pd.concat([existing, new_df], ignore_index=True)
@@ -423,14 +446,15 @@ def update(store, store_type, staging, api_key, resume_restricted_date):
         df = new_df
 
     successful_query_dates = [d for d, result in run_results.items() if result["ok"]]
-    if not new_df.empty:
-        keys = [c for c in ["DiscNo", "Code", "DiscDate", "DocType"] if c in df.columns]
-        if keys:
-            df = df.drop_duplicates(keys)
+    legacy_before = set(previous.get("legacy_raw_pending_dates", []))
+    legacy_pending = legacy_before - set(successful_query_dates)
+    # The final replay can also be an empty day. Release its duplicate evidence.
+    if not new_df.empty or legacy_pending != legacy_before:
+        df = reconcile_disclosures(df, legacy_pending)
 
     got = set(df["ticker"].astype(str)) if len(df) and "ticker" in df.columns else set()
     if successful_query_dates:
-        if not new_df.empty:
+        if not new_df.empty or len(df) != len(existing):
             with atomic_output(raw_out) as path:
                 df.to_csv(path, index=False)
         coverage = universe.copy()
@@ -486,7 +510,6 @@ def update(store, store_type, staging, api_key, resume_restricted_date):
         ),
     }
 
-    legacy_pending = set(previous.get("legacy_raw_pending_dates", [])) - set(successful_query_dates)
     if legacy_pending:
         state["legacy_raw_pending_dates"] = sorted(legacy_pending)
 

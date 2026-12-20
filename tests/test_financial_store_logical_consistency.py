@@ -136,3 +136,67 @@ def test_legacy_state_with_unexplained_raw_ahead(monkeypatch, store):
         daily.main()
     assert not (store / fs.CURRENT).exists()
     assert before == [p.read_bytes() for p in (raw, progress)]
+
+
+def _report(value, number="101"):
+    return {**row(DAY), "DiscNo": number, "DocType": "A", "Sales": value}
+
+
+def _legacy_reports(store, dates):
+    (store / fs.RAW).write_text(
+        "ticker,Code,DiscDate,query_date,DiscNo,DocType,Sales\n"
+        + "".join(f"1234,12340,{DAY},{day},101,A,100\n" for day in dates)
+    )
+
+
+@pytest.mark.parametrize("number", ["101", 101])
+def test_legacy_replay_conflict_preserves_pending(monkeypatch, store, number):
+    _legacy_reports(store, [DAY])
+    monkeypatch.setenv("JQUANTS_FIN_SUMMARY_MAX_DATES_PER_RUN", "0")
+    replies(monkeypatch, [])
+    daily.main()
+    old = fs.current(store)
+    before = fs.inventory(old)
+    monkeypatch.setenv("JQUANTS_FIN_SUMMARY_MAX_DATES_PER_RUN", "1")
+    replies(monkeypatch, [{"data": [_report("200", number)]}])
+    with pytest.raises(ValueError, match="conflicting financial"):
+        daily.main()
+    assert fs.current(store) == old and fs.inventory(old) == before
+    assert state(store)["last_successful_query_date"] is None
+    assert state(store)["legacy_raw_pending_dates"] == [DAY]
+    assert DAY in state(store)["failed_dates_carryover"]
+    calls = replies(monkeypatch, [{"data": [_report("100", number)]}])
+    daily.main()
+    assert calls == [{"date": [DAY]}]
+    assert state(store)["rows_saved_total"] == 1
+    assert not state(store)["failed_dates_carryover"]
+
+
+def test_conflicting_pages_do_not_advance(monkeypatch, store):
+    monkeypatch.setenv("JQUANTS_FIN_SUMMARY_MAX_DATES_PER_RUN", "1")
+    replies(monkeypatch, [
+        {"data": [_report("100")], "pagination_key": "second"},
+        {"data": [_report("200")]},
+    ])
+    with pytest.raises(ValueError, match="conflicting financial"):
+        daily.main()
+    assert not (store / fs.STATE).exists()
+    assert not (store / fs.RAW).exists()
+    replies(monkeypatch, [{"data": [_report("100"), _report("100"), _report("200", "102")]}])
+    daily.main()
+    assert state(store)["rows_saved_total"] == 2
+
+
+@pytest.mark.parametrize("final_rows", [[], [_report("100")]])
+def test_pending_legacy_evidence_survives_dedup(monkeypatch, store, final_rows):
+    _legacy_reports(store, [DAY, NEXT])
+    monkeypatch.setenv("JQUANTS_FIN_SUMMARY_MAX_DATES_PER_RUN", "1")
+    calls = replies(monkeypatch, [{"data": [_report("100")]}, {"data": final_rows}])
+    daily.main()
+    assert state(store)["legacy_raw_pending_dates"] == [NEXT]
+    assert NEXT in state(store)["failed_dates_carryover"]
+    daily.main()
+    assert calls == [{"date": [DAY]}, {"date": [NEXT]}]
+    assert state(store)["rows_saved_total"] == 1
+    assert not state(store)["failed_dates_carryover"]
+    assert "legacy_raw_pending_dates" not in state(store)
