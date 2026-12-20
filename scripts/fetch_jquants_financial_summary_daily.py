@@ -1,15 +1,19 @@
 import argparse
 import http.client
 import json
+import math
 import os
 import re
+import socket
+import stat
 import sys
 import tempfile
 import time
 import urllib.error
 import urllib.request
 from contextlib import contextmanager
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from urllib.parse import urlencode
 
@@ -129,18 +133,130 @@ def parse_subscription_window(message: str):
     return m.group(1), m.group(2)
 
 
-def fetch_one_date(target_date: str, api_key: str, max_attempts: int = 3):
+RETRYABLE_HTTP = {429, 500, 502, 503, 504}
+MAX_RETRY_WAIT = 60
+
+
+def retry_after_seconds(value, timestamp):
+    if not value:
+        return 0
+    value = value.strip()
+    if re.fullmatch(r"[0-9]+", value):
+        digits = value.lstrip("0")
+        # Beyond this range no representable calendar year can meet the deadline.
+        if len(digits) > 12:
+            return math.inf
+        return int(digits or "0")
+    try:
+        deadline = parsedate_to_datetime(value)
+        if deadline.tzinfo is None:
+            # The obsolete asctime form of HTTP-date is implicitly GMT.
+            if not re.fullmatch(r"[A-Za-z]{3} [A-Za-z]{3} [ 0-9][0-9] [0-9:]{8} [0-9]{4}", value):
+                return 0
+            deadline = deadline.replace(tzinfo=UTC)
+        return max(0, math.ceil(deadline.timestamp() - timestamp))
+    except (TypeError, ValueError, OSError, OverflowError):
+        return 0
+
+
+COOLDOWN_NAME = ".financial-api-cooldown.json"
+RATE_LIMIT_FALLBACK_SECONDS = 60
+
+
+def checked_deadline(value):
+    if value == "manual" or (type(value) is int and value >= 0):
+        return value
+    raise ValueError("invalid financial API cooldown deadline")
+
+
+def stronger_deadline(first, second):
+    if "manual" in (first, second):
+        return "manual"
+    return max((item for item in (first, second) if item is not None), default=None)
+
+
+def cooldown_record(pairs):
+    if len(pairs) != 1 or pairs[0][0] != "retry_not_before_epoch":
+        raise ValueError("invalid cooldown record")
+    return dict(pairs)
+
+
+class StoreCooldown:
+    """Single writer, protected by the caller's exclusive store lock."""
+
+    def __init__(self, store, state_deadline):
+        self.path = store / COOLDOWN_NAME
+        self.deadline = None if state_deadline is None else checked_deadline(state_deadline)
+        try:
+            mode = self.path.lstat().st_mode
+        except FileNotFoundError:
+            return
+        except OSError:
+            raise ValueError("unreadable financial API cooldown file") from None
+        try:
+            if not stat.S_ISREG(mode):
+                raise ValueError
+            with self.path.open("rb") as stream:
+                raw = stream.read(4097)
+            if len(raw) > 4096:
+                raise ValueError
+            record = json.loads(raw, object_pairs_hook=cooldown_record)
+            if not isinstance(record, dict):
+                raise ValueError
+            disk = checked_deadline(record["retry_not_before_epoch"])
+            self.deadline = stronger_deadline(self.deadline, disk)
+        except (ValueError, OSError, RecursionError):
+            raise ValueError("invalid or unreadable financial API cooldown file") from None
+
+    def active(self):
+        return self.deadline == "manual" or (
+            self.deadline is not None and time.time() < self.deadline
+        )
+
+    def extend(self, deadline):
+        deadline = stronger_deadline(self.deadline, deadline)
+        try:
+            with atomic_output(self.path) as temp:
+                temp.write_text(json.dumps({"retry_not_before_epoch": deadline}))
+                fs.sync(temp)
+            fs.sync(self.path.parent)
+        except OSError:
+            raise OSError("financial API cooldown persistence failed") from None
+        self.deadline = deadline
+        return deadline
+
+
+def fetch_one_date(target_date: str, api_key: str, max_attempts: int = 3, *, cooldown=None):
+    if not 1 <= max_attempts <= 3:
+        raise ValueError("max_attempts must be between 1 and 3")
+    history = []
+    waited = 0
     headers = {
         "x-api-key": api_key,
         "User-Agent": "jp-stock-analysis-engine-fin-summary-auto-backfill",
     }
     continuation_seen = False
     for attempt in range(1, max_attempts + 1):
+        retryable = False
+        server_wait = 0
+        stop_run = False
+        retry_at = None
         records = []
         seen = set()
         query = {"date": target_date}
         try:
             for _ in range(MAX_PAGES):
+                if cooldown is not None and cooldown.active():
+                    return {
+                        "ok": False,
+                        "records": [],
+                        "attempt": attempt,
+                        "reason": "COOLDOWN_ACTIVE",
+                        "error": {"partial": continuation_seen},
+                        "retry_history": history,
+                        "stop_run": True,
+                        "retry_at": cooldown.deadline,
+                    }
                 url = "https://api.jquants.com/v2/fins/summary?" + urlencode(query)
                 request = urllib.request.Request(url, headers=headers)
                 with urllib.request.urlopen(request, timeout=90) as response:
@@ -152,6 +268,7 @@ def fetch_one_date(target_date: str, api_key: str, max_attempts: int = 3):
                         "records": records,
                         "attempt": attempt,
                         "reason": "OK",
+                        "retry_history": history,
                         "error": None,
                     }
                 key = payload["pagination_key"]
@@ -164,6 +281,24 @@ def fetch_one_date(target_date: str, api_key: str, max_attempts: int = 3):
         except urllib.error.HTTPError as exc:
             reason = "HTTP_ERROR"
             error = {"type": "HTTPError", "code": exc.code}
+            retryable = exc.code in RETRYABLE_HTTP
+            timestamp = time.time()
+            server_wait = retry_after_seconds(
+                exc.headers.get("Retry-After") if exc.headers else None, timestamp
+            )
+            if server_wait:
+                retry_at = (
+                    "manual" if math.isinf(server_wait) else math.ceil(timestamp + server_wait)
+                )
+            if retry_at is not None and cooldown is not None:
+                try:
+                    retry_at = cooldown.extend(retry_at)
+                except OSError:
+                    exc.close()
+                    raise
+                if server_wait and retry_at != "manual":
+                    server_wait = max(server_wait, retry_at - timestamp)
+            stop_run = retry_at is not None
             if continuation_seen:
                 reason = "INCOMPLETE_PAGE_FETCH"
             elif exc.code == 400:
@@ -177,16 +312,49 @@ def fetch_one_date(target_date: str, api_key: str, max_attempts: int = 3):
                     error.update(subscription_start=start, subscription_end=end)
             elif exc.code == 403:
                 reason = "PLAN_NOT_AVAILABLE"
+            exc.close()
         except ValueError:
             reason = "INVALID_RESPONSE"
             error = {"type": "InvalidResponse"}
         except (OSError, http.client.HTTPException) as exc:
-            if attempt < max_attempts:
-                time.sleep(30 * attempt)
+            cause = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+            retryable = isinstance(
+                cause, (TimeoutError, ConnectionError, socket.gaierror, http.client.IncompleteRead)
+            )
+            reason = "NETWORK_OR_DNS_RETRY_EXHAUSTED" if retryable else "NETWORK_ERROR"
+            error = {
+                "type": type(cause).__name__ if isinstance(cause, OSError) else type(exc).__name__
+            }
+        if retryable:
+            delay = max(min(2 ** (attempt - 1), 16), server_wait)
+            exhausted = attempt == max_attempts
+            over_budget = delay > MAX_RETRY_WAIT - waited
+            history.append(
+                {
+                    "attempt": attempt,
+                    "reason": error["type"],
+                    "http_status": error.get("code"),
+                    "wait_seconds": 0 if exhausted or over_budget else delay,
+                    "partial": continuation_seen,
+                }
+            )
+            if not exhausted and not over_budget:
+                time.sleep(delay)
+                waited += delay
                 continue
-            reason = "NETWORK_OR_DNS_RETRY_EXHAUSTED"
-            error = {"type": type(exc).__name__}
+            if error.get("code") == 429 and retry_at is None:
+                retry_at = math.ceil(timestamp + RATE_LIMIT_FALLBACK_SECONDS)
+                if cooldown is not None:
+                    retry_at = cooldown.extend(retry_at)
+            stop_run = error.get("code") == 429 or bool(server_wait)
+            error["attempt_limit_reached"] = exhausted
+            error["wait_budget_exceeded"] = over_budget
+        if continuation_seen:
+            error["partial"] = True
         return {
+            "retry_history": history,
+            "stop_run": stop_run,
+            "retry_at": retry_at,
             "ok": False,
             "records": [],
             "attempt": attempt,
@@ -236,8 +404,17 @@ def recovery_queue(state):
     return queue
 
 
-def build_target_dates(state, *, resume_restricted_date=None):
-    today = datetime.now(JST).date()
+def eligible_through(now):
+    raw = os.getenv("JQUANTS_FIN_SUMMARY_LAG_DAYS", "2")
+    if not re.fullmatch(r"[0-9]{1,3}", raw) or not 1 <= int(raw) <= 365:
+        raise ValueError("financial lag must be 1 to 365 calendar days")
+    if now.tzinfo is None:
+        raise ValueError("an aware acquisition timestamp is required")
+    return now.astimezone(JST).date() - timedelta(days=int(raw))
+
+
+def build_target_dates(state, *, resume_restricted_date=None, cutoff=None):
+    upper = eligible_through(datetime.now(JST)) if cutoff is None else cutoff
     queue = recovery_queue(state)
     restricted = {day for day, info in queue.items() if info["reason"] in RESTRICTION_REASONS}
     pending = [day for day in queue if day not in restricted]
@@ -255,7 +432,7 @@ def build_target_dates(state, *, resume_restricted_date=None):
 
     incremental = []
     d = start
-    while d <= today:
+    while d <= upper:
         if d.isoformat() not in restricted:
             incremental.append(d.isoformat())
         d += timedelta(days=1)
@@ -263,16 +440,18 @@ def build_target_dates(state, *, resume_restricted_date=None):
     seen = set()
     result = []
     for d in pending + incremental:
-        if d not in seen:
+        if d <= upper.isoformat() and d not in seen:
             seen.add(d)
             result.append(d)
 
     return result
 
 
-def main(*, resume_restricted_date=None):
+def main(*, resume_restricted_date=None, now=None):
+    started = now if now is not None else datetime.now(JST)
     load_env_file(PROJECT_DIR / ".env")
 
+    cutoff = eligible_through(started)
     api_key = os.getenv("JQUANTS_API_KEY")
     if not api_key:
         raise SystemExit("JQUANTS_API_KEY: MISSING")
@@ -294,7 +473,9 @@ def main(*, resume_restricted_date=None):
         else:
             source = fs.prepare(store, store)
         with fs.staging_copy(store, source) as staging:
-            state = update(store, store_type, staging, api_key, resume_restricted_date)
+            state = update(
+                store, store_type, staging, api_key, resume_restricted_date, started, cutoff
+            )
             fs.publish(store, staging)
         try:
             with (store / RUN_LOG_NAME).open("a") as stream:
@@ -338,7 +519,7 @@ def reconcile_disclosures(df, legacy_pending):
     return df.loc[keep]
 
 
-def update(store, store_type, staging, api_key, resume_restricted_date):
+def update(store, store_type, staging, api_key, resume_restricted_date, started, cutoff):
     raw_out = staging / RAW_NAME
     coverage_out = staging / COVERAGE_NAME
     state_out = staging / STATE_NAME
@@ -365,12 +546,24 @@ def update(store, store_type, staging, api_key, resume_restricted_date):
         }
         previous["legacy_raw_pending_dates"] = list(previous["failed_dates_carryover"])
     checkpoint = previous.get("last_successful_query_date")
-    candidates = build_target_dates(previous, resume_restricted_date=resume_restricted_date)
+    candidates = build_target_dates(
+        previous, resume_restricted_date=resume_restricted_date, cutoff=cutoff
+    )
 
-    max_dates_per_run = int(os.getenv("JQUANTS_FIN_SUMMARY_MAX_DATES_PER_RUN", "20"))
+    try:
+        max_dates_per_run = int(os.getenv("JQUANTS_FIN_SUMMARY_MAX_DATES_PER_RUN", "20"))
+    except ValueError:
+        raise ValueError("invalid financial date limit") from None
     if max_dates_per_run < 0:
         raise ValueError("negative financial date limit")
     target_dates = candidates[:max_dates_per_run]
+
+    cooldown = StoreCooldown(store, previous.get("retry_not_before_epoch"))
+    retry_at = cooldown.deadline
+    if cooldown.active():
+        target_dates = []
+    else:
+        retry_at = None
 
     all_rows = []
     failed_dates = {}
@@ -387,18 +580,22 @@ def update(store, store_type, staging, api_key, resume_restricted_date):
     for target_date in target_dates:
         print("fetch", target_date)
 
-        result = fetch_one_date(target_date, api_key, max_attempts=3)
+        result = fetch_one_date(target_date, api_key, max_attempts=3, cooldown=cooldown)
         run_results[target_date] = {
             "ok": result["ok"],
             "attempt": result["attempt"],
             "reason": result["reason"],
             "raw_count": len(result["records"]),
+            "retry_history": result.get("retry_history", []),
             "error": result["error"],
         }
 
         if not result["ok"]:
             err = result["error"] or {}
             reason = result["reason"]
+
+            if result.get("stop_run"):
+                retry_at = result["retry_at"]
 
             if reason == "OUT_OF_SUBSCRIPTION_DATE_RANGE":
                 subscription_start = err.get("subscription_start")
@@ -415,6 +612,8 @@ def update(store, store_type, staging, api_key, resume_restricted_date):
                 "detail": err,
             }
             print("  failed:", reason, err)
+            if result.get("stop_run"):
+                break
             time.sleep(20)
             continue
 
@@ -479,6 +678,10 @@ def update(store, store_type, staging, api_key, resume_restricted_date):
     state = {
         "endpoint": "/v2/fins/summary",
         "query_mode": "date",
+        "run_started_at_jst": started.astimezone(JST).isoformat(),
+        "eligible_through_jst": cutoff.isoformat(),
+        "dates_after_cutoff_reason": "ACQUISITION_LAG",
+        "retry_not_before_epoch": retry_at,
         "last_run_at_jst": datetime.now(JST).isoformat(),
         "store_type": store_type,
         "store_dir": str(store),

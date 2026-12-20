@@ -90,7 +90,7 @@ def http_error(code, message):
 )
 def test_first_page_http_error(monkeypatch, code, reason):
     body = "private-body 2024-01-01 ~ 2024-12-31"
-    replies(monkeypatch, [http_error(code, body)])
+    replies(monkeypatch, [http_error(code, body) for _ in range(3 if code == 500 else 1)])
     result = daily.fetch_one_date(DAY, "fixture")
     assert result["reason"] == reason
     assert not result["records"]
@@ -120,7 +120,7 @@ def state(store):
 
 def test_mixed_then_retry(monkeypatch, store, capsys):
     page = {"data": [row(DAY)], "pagination_key": TOKEN}
-    replies(monkeypatch, [page, http_error(500, "private-body"), {"data": [row(NEXT)]}])
+    replies(monkeypatch, [page, http_error(500, "private-body")] * 3 + [{"data": [row(NEXT)]}])
     daily.main()
     raw = store / daily.RAW_NAME
     assert list(daily.pd.read_csv(raw)["DiscDate"]) == [NEXT]
@@ -213,7 +213,7 @@ def test_incomplete_day_recovered_after_later_success(monkeypatch, store, capsys
         if failure == "bad_record"
         else http_error(int(failure), "private-body 2024-01-01 ~ 2024-12-31")
     )
-    replies(monkeypatch, [first, second, {"data": [row(NEXT)]}])
+    replies(monkeypatch, [first, second] * (3 if failure == "500" else 1) + [{"data": [row(NEXT)]}])
     daily.main()
     snapshot = state(store)
     assert snapshot["successful_query_dates_last_run"] == [NEXT]
@@ -290,7 +290,7 @@ def test_retry_first_page_restriction_after_partial_progress(monkeypatch):
 def test_persistent_recovery_across_runs(monkeypatch, store, capsys, code, reason):
     later = "2024-04-07"
     page = {"data": [row(DAY)], "pagination_key": TOKEN}
-    replies(monkeypatch, [page, http_error(500, "private-body"), {"data": [row(NEXT)]}])
+    replies(monkeypatch, [page, http_error(500, "private-body")] * 3 + [{"data": [row(NEXT)]}])
     daily.main()
     assert DAY in state(store)["failed_dates_carryover"]
     monkeypatch.setenv("JQUANTS_FIN_SUMMARY_MAX_DATES_PER_RUN", "1")
