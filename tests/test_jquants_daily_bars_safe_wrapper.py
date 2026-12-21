@@ -61,6 +61,7 @@ def _run_wrapper(
         text=True,
         capture_output=True,
         check=False,
+        timeout=25,
     )
 
 

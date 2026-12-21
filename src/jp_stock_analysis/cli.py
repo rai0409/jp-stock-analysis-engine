@@ -50,7 +50,6 @@ from jp_stock_analysis.analysis.valuation import analyze_valuation
 from jp_stock_analysis.config import AnalysisConfig
 from jp_stock_analysis.data.incremental_prices import (
     update_incremental_price_store,
-    verify_price_store,
     write_reports,
 )
 from jp_stock_analysis.errors import JPStockAnalysisError, ProviderError
@@ -565,6 +564,11 @@ def build_parser() -> argparse.ArgumentParser:
     daily_bars.add_argument("--sleep-seconds", default=90.0, type=float)
     daily_bars.add_argument("--max-retries", default=2, type=int)
     daily_bars.add_argument("--cache-dir", default=".cache/jquants")
+    daily_bars.add_argument(
+        "--expect-trading-day",
+        action="store_true",
+        help="verify a single trading date and recheck its previously empty response",
+    )
     daily_bars.add_argument("--allow-network", action="store_true")
 
     listed_master = subparsers.add_parser(
@@ -1320,6 +1324,7 @@ def _run_fetch_jquants_daily_bars_incremental(args: argparse.Namespace) -> int:
             start_date=args.start_date,
             end_date=args.end_date,
             allow_network=args.allow_network,
+            expect_trading_day=args.expect_trading_day,
             sleep_seconds=args.sleep_seconds,
             max_retries=args.max_retries,
         )
@@ -1429,8 +1434,7 @@ def _run_filter_topix_universe_by_coverage(args: argparse.Namespace) -> int:
 
 def _run_verify_price_store(args: argparse.Namespace) -> int:
     try:
-        report = verify_price_store(args.store_dir, universe_file=args.universe_file)
-        write_reports(args.store_dir, universe_file=args.universe_file)
+        report, _ = write_reports(args.store_dir, universe_file=args.universe_file)
     except (ValueError, JPStockAnalysisError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1

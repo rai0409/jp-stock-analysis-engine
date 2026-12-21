@@ -46,6 +46,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
 
+from jp_stock_analysis.data.price_transaction import atomic_file, reject_store_output
 from jp_stock_analysis.errors import DataValidationError
 
 _TICKER_ALIASES = ("ticker", "code", "localcode", "local_code")
@@ -199,9 +200,7 @@ def prepare_price_csv(
 
     absent = sorted(ticker for ticker, count in rows_per_ticker.items() if count == 0)
     if absent:
-        raise DataValidationError(
-            "requested ticker(s) absent from input CSV: " + ", ".join(absent)
-        )
+        raise DataValidationError("requested ticker(s) absent from input CSV: " + ", ".join(absent))
 
     if min_rows_after is not None:
         short = sorted(
@@ -212,13 +211,13 @@ def prepare_price_csv(
         if short:
             raise DataValidationError(
                 f"insufficient rows on or after {from_date.isoformat()}: "
-                f"need >= {min_rows_after} per ticker, got "
-                + ", ".join(short)
+                f"need >= {min_rows_after} per ticker, got " + ", ".join(short)
             )
 
     out_path = Path(output_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    with out_path.open("w", encoding="utf-8", newline="") as handle:
+    reject_store_output(out_path)
+    with atomic_file(out_path) as temp, temp.open("w", encoding="utf-8", newline="") as handle:
         writer = csv.writer(handle, lineterminator="\n")
         writer.writerow(["ticker", "date", "close"])
         for ticker, parsed_date, close in rows:

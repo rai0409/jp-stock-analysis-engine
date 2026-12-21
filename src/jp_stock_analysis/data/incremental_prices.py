@@ -9,13 +9,17 @@ from __future__ import annotations
 
 import csv
 import json
+import math
+import re
 import time
+import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Literal, Protocol
 
+from jp_stock_analysis.data import price_transaction as tx
 from jp_stock_analysis.errors import DataValidationError, ProviderError
 from jp_stock_analysis.schemas import PriceBar
 from jp_stock_analysis.validation.jquants_prices import PriceField
@@ -62,11 +66,18 @@ class IncrementalFetchResult:
 
 def normalize_ticker(value: str) -> str:
     token = str(value or "").strip()
-    if len(token) == 5 and token.endswith("0") and token[:4].isdigit():
+    if len(token) == 5 and token.endswith("0") and token[:4].isascii() and token[:4].isalnum():
         return token[:4]
     if token.isdigit() and len(token) < 4:
         return token.zfill(4)
     return token
+
+
+def validated_ticker(value):
+    ticker = normalize_ticker(value)
+    if not re.fullmatch(r"[0-9][0-9A-Z]{3,4}", ticker):
+        raise DataValidationError("invalid daily bar ticker")
+    return ticker
 
 
 def load_universe_file(path: str | Path) -> list[str]:
@@ -133,10 +144,25 @@ def _read_store(path: Path) -> list[dict[str, str]]:
     if not path.is_file():
         return []
     with path.open(encoding="utf-8-sig", newline="") as handle:
-        rows = list(csv.DictReader(handle))
-    expected = ["ticker", "date", "close"]
-    if rows and list(rows[0]) != expected:
-        raise DataValidationError(f"price store must have columns {expected}")
+        reader = csv.DictReader(handle, strict=True)
+        if reader.fieldnames != ["ticker", "date", "close"]:
+            raise DataValidationError("invalid price store header")
+        rows = list(reader)
+    seen = set()
+    for row in rows:
+        if None in row or None in row.values():
+            raise DataValidationError("invalid close CSV width")
+        key = (normalize_ticker(row["ticker"]), row["date"])
+        if (
+            not re.fullmatch(r"[0-9][0-9A-Z]{3,4}", key[0])
+            or date.fromisoformat(key[1]).isoformat() != key[1]
+            or not math.isfinite(float(row["close"]))
+            or float(row["close"]) <= 0
+        ):
+            raise DataValidationError("invalid close CSV data")
+        if key in seen:
+            raise DataValidationError("duplicate close key")
+        seen.add(key)
     return rows
 
 
@@ -189,6 +215,8 @@ def _bar_to_store_row(bar: PriceBar, *, price_field: PriceField) -> dict[str, st
         value = bar.close
     else:
         raise DataValidationError(f"invalid price_field {price_field!r}")
+    if not math.isfinite(float(value)) or float(value) <= 0:
+        raise DataValidationError("invalid close price")
     return {
         "ticker": normalize_ticker(bar.ticker),
         "date": bar.date.isoformat(),
@@ -246,8 +274,10 @@ def verify_price_store(
     store = Path(store_dir)
     price_file = store / STORE_CSV
     rows = _read_store(price_file)
-    universe = load_universe_file(universe_file) if universe_file else sorted(
-        {normalize_ticker(row["ticker"]) for row in rows}
+    universe = (
+        load_universe_file(universe_file)
+        if universe_file
+        else sorted({normalize_ticker(row["ticker"]) for row in rows})
     )
     keys = [(normalize_ticker(row["ticker"]), row["date"]) for row in rows]
     duplicate_count = len(keys) - len(set(keys))
@@ -308,13 +338,64 @@ def verify_price_store(
     return report
 
 
-def write_reports(
+def _validate_store(directory):
+    path = directory / STORE_CSV
+    rows = _read_store(path)
+    state_path = directory / FETCH_STATE
+    if state_path.exists():
+        state = json.loads(state_path.read_text())
+        days = {r["date"] for r in rows}
+        expected = {
+            "date_min": min(days, default=None),
+            "date_max": max(days, default=None),
+            "row_count": len(rows),
+            "ticker_count": len({r["ticker"] for r in rows}),
+        }
+        if not path.exists() or any(state.get(k) != v for k, v in expected.items()):
+            raise DataValidationError("close CSV and state disagree")
+        last = state.get("last_successful_date")
+        if last and last not in days and last not in state.get("no_universe_rows", []):
+            raise DataValidationError("close checkpoint lacks evidence")
+
+    coverage_path = directory / COVERAGE_REPORT
+    eligibility_path = directory / ELIGIBILITY_REPORT
+    if coverage_path.exists():
+        coverage = json.loads(coverage_path.read_text())
+        days = {r["date"] for r in rows}
+        if (
+            coverage.get("rows") != len(rows)
+            or coverage.get("ticker_count") != len({normalize_ticker(r["ticker"]) for r in rows})
+            or coverage.get("date_min") != min(days, default=None)
+            or coverage.get("date_max") != max(days, default=None)
+        ):
+            raise DataValidationError("close coverage disagrees with CSV")
+        if eligibility_path.exists():
+            eligibility = json.loads(eligibility_path.read_text())
+            for key in (
+                "latest_eligible_decision_dates",
+                "excluded_tickers",
+                "missing_universe_tickers",
+            ):
+                if key not in coverage or eligibility.get(key) != coverage[key]:
+                    raise DataValidationError("close eligibility disagrees with coverage")
+    elif eligibility_path.exists():
+        raise DataValidationError("close eligibility lacks coverage")
+
+
+def write_reports(store_dir, *, universe_file=None):
+    with tx.transaction(store_dir, tx.CLOSE, _validate_store) as stage:
+        return _write_reports(stage, universe_file=universe_file, root=Path(store_dir))
+
+
+def _write_reports(
     store_dir: str | Path,
     *,
+    root: Path,
     universe_file: str | Path | None = None,
 ) -> tuple[dict[str, object], dict[str, object]]:
     store = Path(store_dir)
     coverage = verify_price_store(store, universe_file=universe_file)
+    coverage["file_path"] = str(root / STORE_CSV)
     eligibility = {
         "disclaimer": RESEARCH_DISCLAIMER,
         "research_only": True,
@@ -361,95 +442,139 @@ def update_incremental_price_store(
     start = _parse_date(start_date, name="start_date")
     end = _parse_date(end_date, name="end_date") if end_date else date.today()
 
-    existing_state = (
-        json.loads(state_path.read_text(encoding="utf-8")) if state_path.is_file() else {}
-    )
-    if existing_state and existing_state.get("price_field") != price_field:
-        raise DataValidationError(
-            f"store price_field is {existing_state.get('price_field')!r}; "
-            f"refusing to mix with {price_field!r}"
+    with tx.transaction(store, tx.CLOSE, _validate_store) as stage:
+        existing_state = (
+            json.loads((stage / FETCH_STATE).read_text()) if (stage / FETCH_STATE).is_file() else {}
         )
-    if price_field == "adjusted_close" and existing_state.get("raw_close_fallback") is True:
-        raise DataValidationError("store state indicates raw_close_fallback=true; refusing")
-
-    existing_rows = _read_store(price_file)
-    candidate_dates = _date_range_weekdays(start, end)
-    to_fetch, complete = _missing_dates(existing_rows, universe, candidate_dates)
-    failed: dict[str, str] = {}
-    retry_events: list[dict[str, object]] = []
-    fetched_dates: list[str] = []
-    new_rows: list[dict[str, str]] = []
-    universe_set = set(universe)
-
-    for day in to_fetch:
-        try:
-            bars = _fetch_with_retry(
-                provider,
-                day,
-                allow_network=allow_network,
-                max_retries=max_retries,
-                sleep_seconds=sleep_seconds,
-                backoff_multiplier=backoff_multiplier,
-                sleep_fn=sleep_fn,
-                retry_events=retry_events,
+        if existing_state and existing_state.get("price_field") != price_field:
+            raise DataValidationError(
+                f"store price_field is {existing_state.get('price_field')!r}; "
+                f"refusing to mix with {price_field!r}"
             )
-            for bar in bars:
-                ticker = normalize_ticker(bar.ticker)
-                if ticker in universe_set:
-                    new_rows.append(_bar_to_store_row(bar, price_field=price_field))
-            fetched_dates.append(day.isoformat())
-        except (ProviderError, DataValidationError) as exc:
-            failed[day.isoformat()] = str(exc)
-            if not continue_on_date_error:
-                break
+        if price_field == "adjusted_close" and existing_state.get("raw_close_fallback") is True:
+            raise DataValidationError("store state indicates raw_close_fallback=true; refusing")
 
-    combined_rows = [*existing_rows, *new_rows]
-    _write_store(price_file, combined_rows)
-    all_rows = _read_store(price_file)
-    coverage, _eligibility = write_reports(store, universe_file=universe_file)
-
-    row_count = int(coverage["rows"])
-    ticker_count = int(coverage["ticker_count"])
-    state = {
-        "universe_name": universe_name or Path(universe_file).stem,
-        "universe_file": str(universe_file),
-        "price_field": price_field,
-        "start_date": start.isoformat(),
-        "last_successful_date": (
-            max(fetched_dates)
-            if fetched_dates
-            else existing_state.get("last_successful_date")
-        ),
-        "date_min": coverage["date_min"],
-        "date_max": coverage["date_max"],
-        "row_count": row_count,
-        "ticker_count": ticker_count,
-        "source": "jquants",
-        "api_version": getattr(provider, "api_version", None),
-        "generated_at": _utc_now(),
-        "raw_close_fallback": False,
-        "failed_dates": failed,
-        "retry_events": retry_events,
-    }
-    state_path.write_text(
-        json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-    )
-    log_path = store / "logs" / f"fetch_{_utc_now().replace(':', '').replace('-', '')}.json"
-    log_path.write_text(
-        json.dumps(
-            {
-                "disclaimer": RESEARCH_DISCLAIMER,
-                "fetched_dates": fetched_dates,
-                "failed_dates": failed,
-                "retry_events": retry_events,
-                "rows_added": len(new_rows),
-            },
-            ensure_ascii=False,
-            indent=2,
+        existing_rows = _read_store(stage / STORE_CSV)
+        candidate_dates = _date_range_weekdays(start, end)
+        to_fetch, complete = _missing_dates(existing_rows, universe, candidate_dates)
+        failures = dict(existing_state.get("failed_dates", {}))
+        pending = set(existing_state.get("pending_dates", []))
+        confirmed = set(existing_state.get("successful_query_dates", []))
+        to_fetch = sorted(
+            set(to_fetch)
+            | {
+                d
+                for d in complete
+                if d.isoformat() not in confirmed
+                or d.isoformat() in pending
+                or d.isoformat() in failures
+            }
         )
-        + "\n",
-        encoding="utf-8",
-    )
+        complete = [d for d in complete if d not in to_fetch]
+        pending.update(d.isoformat() for d in to_fetch)
+        no_rows = set(existing_state.get("no_universe_rows", []))
+        failed: dict[str, str] = {}
+        retry_events: list[dict[str, object]] = []
+        fetched_dates: list[str] = []
+        new_rows: list[dict[str, str]] = []
+        universe_set = set(universe)
+
+        for day in to_fetch:
+            try:
+                bars = _fetch_with_retry(
+                    provider,
+                    day,
+                    allow_network=allow_network,
+                    max_retries=max_retries,
+                    sleep_seconds=sleep_seconds,
+                    backoff_multiplier=backoff_multiplier,
+                    sleep_fn=sleep_fn,
+                    retry_events=retry_events,
+                )
+                batch = []
+                for bar in bars:
+                    if bar.date != day:
+                        raise DataValidationError("unexpected close date")
+                    ticker = validated_ticker(bar.ticker)
+                    if ticker in universe_set:
+                        item = _bar_to_store_row(bar, price_field=price_field)
+                        batch.append(item)
+                new_rows.extend(batch)
+                if batch:
+                    no_rows.discard(day.isoformat())
+                else:
+                    no_rows.add(day.isoformat())
+                failures.pop(day.isoformat(), None)
+                pending.discard(day.isoformat())
+                fetched_dates.append(day.isoformat())
+            except (ProviderError, DataValidationError, ValueError, OverflowError) as exc:
+                failed[day.isoformat()] = str(exc)
+                if not continue_on_date_error:
+                    break
+
+        combined_rows = [*existing_rows, *new_rows]
+        expected = {(normalize_ticker(r["ticker"]), r["date"]): r["close"] for r in combined_rows}
+        if existing_rows and not existing_state:
+            old = {(normalize_ticker(r["ticker"]), r["date"]) for r in existing_rows}
+            if not old.issubset({(r["ticker"], r["date"]) for r in new_rows}):
+                raise DataValidationError(
+                    "legacy close provenance unknown; replay in a separate store"
+                )
+        _write_store(stage / STORE_CSV, combined_rows)
+        all_rows = _read_store(stage / STORE_CSV)
+        if {(r["ticker"], r["date"]): r["close"] for r in all_rows} != expected:
+            raise DataValidationError("incomplete staged close CSV")
+        coverage, _eligibility = _write_reports(stage, universe_file=universe_file, root=store)
+
+        row_count = int(coverage["rows"])
+        ticker_count = int(coverage["ticker_count"])
+        state = {
+            "universe_name": universe_name or Path(universe_file).stem,
+            "universe_file": str(universe_file),
+            "price_field": price_field,
+            "start_date": start.isoformat(),
+            "last_successful_date": (
+                max(
+                    filter(None, [existing_state.get("last_successful_date"), *fetched_dates]),
+                    default=None,
+                )
+            ),
+            "date_min": coverage["date_min"],
+            "date_max": coverage["date_max"],
+            "row_count": row_count,
+            "ticker_count": ticker_count,
+            "source": "jquants",
+            "api_version": getattr(provider, "api_version", None),
+            "generated_at": _utc_now(),
+            "raw_close_fallback": False,
+            "failed_dates": failures | failed,
+            "pending_dates": sorted(pending),
+            "successful_query_dates": sorted(confirmed.union(fetched_dates)),
+            "no_universe_rows": sorted(no_rows),
+            "retry_events": retry_events,
+        }
+        (stage / FETCH_STATE).write_text(
+            json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
+    log_path = store / "logs" / f"fetch_{uuid.uuid4().hex}.json"
+    try:
+        log_path.write_text(
+            json.dumps(
+                {
+                    "disclaimer": RESEARCH_DISCLAIMER,
+                    "fetched_dates": fetched_dates,
+                    "failed_dates": failed,
+                    "retry_events": retry_events,
+                    "rows_added": len(new_rows),
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+    except OSError as exc:
+        raise OSError("price generation published; run log write failed") from exc
     warnings = []
     if price_field == "close":
         warnings.append("raw close requested explicitly; adjusted-close guarantee does not apply")
